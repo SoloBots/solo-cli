@@ -4,6 +4,7 @@ pub mod config;
 pub mod core;
 pub mod gc;
 pub mod init;
+pub mod robot;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -33,6 +34,11 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<core::CoreCommand>,
     },
+    /// Set up and inspect robots over SSH
+    Robot {
+        #[command(subcommand)]
+        command: robot::RobotCommand,
+    },
     /// Listen for GameController packets and print the game state
     #[command(name = "gc", visible_alias = "gamecontroller")]
     Gc(gc::GcArgs),
@@ -58,6 +64,7 @@ pub fn run(command: Command, mode: &mut Mode) -> Result<Flow> {
     match command {
         Command::Init(args) => init::run(&args)?,
         Command::Core { command } => core::run(command, mode)?,
+        Command::Robot { command } => robot::run(command)?,
         Command::Gc(args) => gc::run(&args)?,
         Command::Config { command } => config::run(command.unwrap_or_default())?,
         Command::Exit => return Ok(Flow::Exit),
