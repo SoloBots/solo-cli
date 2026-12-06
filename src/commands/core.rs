@@ -1,33 +1,64 @@
-use crate::SessionContext;
+//! `solo core`: commands for the solo-core robot software.
+
+use anyhow::Result;
 use clap::Subcommand;
 
+use crate::config::Config;
+use crate::repos;
+use crate::shell::Mode;
+
+const CORE_REPO: &str = "solo-core";
+
 #[derive(Subcommand, Debug, Clone)]
-pub enum CoreCommands {
-    Status,       // prints out information about where the core repo is, the git state etc
-    CompileLocal, // runs the compiler
-    CompileRobot, // cross compiles
-    Back,         // Go back to the main solo menu
+pub enum CoreCommand {
+    /// Show where solo-core is checked out and its git state
+    Status,
+    /// Build solo-core for this machine
+    CompileLocal,
+    /// Cross compile solo-core for the robot
+    CompileRobot,
+    /// Leave core mode and return to the main prompt
+    Back,
 }
 
-pub fn handle_core_command(subcommand: Option<CoreCommands>, context: &mut SessionContext) {
-    match subcommand {
+pub fn run(command: Option<CoreCommand>, mode: &mut Mode) -> Result<()> {
+    match command {
         None => {
-            println!("Entering Core subsystem. Type 'back' to go to main menu.");
-            *context = SessionContext::Core;
+            println!("Entering core mode. Type `back` to return, `help` for commands.");
+            *mode = Mode::Core;
         }
-        Some(CoreCommands::Status) => {
-            println!("⚙️ Core initialized successfully.");
-            //TODO
-        }
-        Some(CoreCommands::CompileLocal) => {
-            println!("📊 Core metrics: CPU 2%, Mem 42MB.");
-        }
-        Some(CoreCommands::CompileRobot) => {
-            println!("📊 Core metrics: CPU 2%, Mem 42MB.");
-        }
-        Some(CoreCommands::Back) => {
-            println!("Returning to main menu.");
-            *context = SessionContext::Main;
-        }
+        Some(CoreCommand::Back) => *mode = Mode::Main,
+        Some(CoreCommand::Status) => status()?,
+        Some(CoreCommand::CompileLocal) => not_implemented("compile-local")?,
+        Some(CoreCommand::CompileRobot) => not_implemented("compile-robot")?,
     }
+    Ok(())
+}
+
+fn status() -> Result<()> {
+    let config = Config::load()?;
+    let path = config.require_repo(CORE_REPO)?;
+
+    println!("📁 {CORE_REPO}: {}", path.display());
+    let branch = repos::git_output(path, &["status", "--short", "--branch"])?;
+    println!("🔀 {branch}");
+
+    if repos::git_succeeds(path, &["rev-parse", "--verify", "--quiet", "HEAD"])? {
+        let last_commit = repos::git_output(path, &["log", "-1", "--format=%h %s (%cr)"])?;
+        println!("📝 Last commit: {last_commit}");
+    } else {
+        println!("📝 No commits yet");
+    }
+    Ok(())
+}
+
+fn not_implemented(command: &str) -> Result<()> {
+    // Resolving the path already tells the user whether core is set up correctly.
+    let config = Config::load()?;
+    let path = config.require_repo(CORE_REPO)?;
+    println!(
+        "🚧 `core {command}` is not implemented yet. It will run in {}",
+        path.display()
+    );
+    Ok(())
 }

@@ -1,18 +1,61 @@
-use std::net::UdpSocket;
+//! `solo gc`: listen for RoboCup GameController broadcasts.
+//!
+//! The packet layout follows `RoboCupGameControlData.h` (version 20) from the
+//! RoboCup Humanoid League GameController. All multi-byte fields are little endian.
+
+use std::net::{Ipv4Addr, UdpSocket};
+
+use anyhow::{Context, Result};
+use clap::Args;
 
 pub const GAMECONTROLLER_DATA_PORT: u16 = 3838;
 pub const GAMECONTROLLER_STRUCT_HEADER: &[u8; 4] = b"RGme";
 pub const GAMECONTROLLER_STRUCT_VERSION: u8 = 20;
+/// Robots per team in every packet, regardless of how many actually play.
+pub const MAX_NUM_PLAYERS: usize = 20;
 
-// Clean, standard Rust structs
-#[derive(Debug)]
+#[derive(Args, Debug, Clone)]
+pub struct GcArgs {
+    /// UDP port to listen on
+    #[arg(long, default_value_t = GAMECONTROLLER_DATA_PORT)]
+    pub port: u16,
+}
+
+pub fn run(args: &GcArgs) -> Result<()> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, args.port))
+        .with_context(|| format!("could not listen on UDP port {}", args.port))?;
+    println!(
+        "📡 Listening for GameController packets on port {} (Ctrl+C to stop)",
+        args.port
+    );
+
+    let mut buf = [0u8; 2048];
+    loop {
+        let (len, src) = socket.recv_from(&mut buf)?;
+        let Some(data) = GameControlData::parse(&buf[..len]) else {
+            continue;
+        };
+        let [home, away] = &data.teams;
+        println!(
+            "[{src}] {:>4}s left | state {} | team {} {} - {} team {}",
+            data.secs_remaining,
+            data.state,
+            home.team_number,
+            home.score,
+            away.score,
+            away.team_number,
+        );
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RobotInfo {
     pub penalty: u8,
     pub secs_till_unpenalised: u8,
     pub cautions: u8,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TeamInfo {
     pub team_number: u8,
     pub field_player_colour: u8,
@@ -25,10 +68,11 @@ pub struct TeamInfo {
     pub players: Vec<RobotInfo>,
 }
 
-#[derive(Debug)]
-pub struct RoboCupGameControlData {
-    pub header: [u8; 4],
-    pub version: u8,
+/// One decoded GameController packet. Fields mirror the C struct one to one,
+/// so not all of them are used yet.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameControlData {
     pub packet_number: u8,
     pub players_per_team: u8,
     pub competition_type: u8,
@@ -43,144 +87,130 @@ pub struct RoboCupGameControlData {
     pub teams: [TeamInfo; 2],
 }
 
-// Helper struct to advance through the byte slice cleanly
-struct Reader<'a> {
-    slice: &'a [u8],
-}
-
-impl<'a> Reader<'a> {
-    fn new(slice: &'a [u8]) -> Self {
-        Self { slice }
-    }
-
-    fn read_u8(&mut self) -> Option<u8> {
-        let (val, rest) = self.slice.split_first()?;
-        self.slice = rest;
-        Some(*val)
-    }
-
-    fn read_u16(&mut self) -> Option<u16> {
-        if self.slice.len() < 2 {
-            return None;
-        }
-        let val = u16::from_le_bytes([self.slice[0], self.slice[1]]);
-        self.slice = &self.slice[2..];
-        Some(val)
-    }
-
-    fn read_i16(&mut self) -> Option<i16> {
-        if self.slice.len() < 2 {
-            return None;
-        }
-        let val = i16::from_le_bytes([self.slice[0], self.slice[1]]);
-        self.slice = &self.slice[2..];
-        Some(val)
-    }
-
-    fn read_team(&mut self) -> Option<TeamInfo> {
-        let team_number = self.read_u8()?;
-        let field_player_colour = self.read_u8()?;
-        let goalkeeper_colour = self.read_u8()?;
-        let goalkeeper = self.read_u8()?;
-        let score = self.read_u8()?;
-        let penalty_shot = self.read_u8()?;
-        let single_shots = self.read_u16()?;
-        let message_budget = self.read_u16()?;
-
-        let mut players = Vec::with_capacity(20);
-        for _ in 0..20 {
-            players.push(RobotInfo {
-                penalty: self.read_u8()?,
-                secs_till_unpenalised: self.read_u8()?,
-                cautions: self.read_u8()?,
-            });
-        }
-
-        Some(TeamInfo {
-            team_number,
-            field_player_colour,
-            goalkeeper_colour,
-            goalkeeper,
-            score,
-            penalty_shot,
-            single_shots,
-            message_budget,
-            players,
-        })
-    }
-}
-
-impl RoboCupGameControlData {
+impl GameControlData {
+    /// Decodes a packet. Returns `None` if it is too short or has the wrong header or version.
     pub fn parse(bytes: &[u8]) -> Option<Self> {
-        let mut reader = Reader::new(bytes);
+        let mut r = Reader(bytes);
 
-        let header = [
-            reader.read_u8()?,
-            reader.read_u8()?,
-            reader.read_u8()?,
-            reader.read_u8()?,
-        ];
-        let version = reader.read_u8()?;
-        let packet_number = reader.read_u8()?;
-        let players_per_team = reader.read_u8()?;
-        let competition_type = reader.read_u8()?;
-        let stopped = reader.read_u8()? != 0;
-        let game_phase = reader.read_u8()?;
-        let state = reader.read_u8()?;
-        let set_play = reader.read_u8()?;
-        let first_half = reader.read_u8()? != 0;
-        let kicking_team = reader.read_u8()?;
-        let secs_remaining = reader.read_i16()?;
-        let secondary_time = reader.read_i16()?;
+        if r.take::<4>()? != *GAMECONTROLLER_STRUCT_HEADER
+            || r.u8()? != GAMECONTROLLER_STRUCT_VERSION
+        {
+            return None;
+        }
 
-        let team1 = reader.read_team()?;
-        let team2 = reader.read_team()?;
-
-        Some(RoboCupGameControlData {
-            header,
-            version,
-            packet_number,
-            players_per_team,
-            competition_type,
-            stopped,
-            game_phase,
-            state,
-            set_play,
-            first_half,
-            kicking_team,
-            secs_remaining,
-            secondary_time,
-            teams: [team1, team2],
+        Some(Self {
+            packet_number: r.u8()?,
+            players_per_team: r.u8()?,
+            competition_type: r.u8()?,
+            stopped: r.u8()? != 0,
+            game_phase: r.u8()?,
+            state: r.u8()?,
+            set_play: r.u8()?,
+            first_half: r.u8()? != 0,
+            kicking_team: r.u8()?,
+            secs_remaining: r.i16()?,
+            secondary_time: r.i16()?,
+            teams: [r.team()?, r.team()?],
         })
     }
 }
 
-/// Clones a repository and runs a list of setup commands inside its directory.
-pub fn receive() -> std::io::Result<()> {
-    let socket = UdpSocket::bind(format!("0.0.0.0:{}", GAMECONTROLLER_DATA_PORT))?;
-    println!(
-        "Listening on port {} (Safe Reader Parser)...",
-        GAMECONTROLLER_DATA_PORT
-    );
+/// Cursor over a byte slice that fails with `None` once the input runs out.
+struct Reader<'a>(&'a [u8]);
 
-    let mut buf = [0u8; 2048];
+impl Reader<'_> {
+    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let (head, rest) = self.0.split_first_chunk::<N>()?;
+        self.0 = rest;
+        Some(*head)
+    }
 
-    loop {
-        let (bytes_len, src) = socket.recv_from(&mut buf)?;
+    fn u8(&mut self) -> Option<u8> {
+        self.take::<1>().map(|[b]| b)
+    }
 
-        if let Some(gc_data) = RoboCupGameControlData::parse(&buf[..bytes_len])
-            && &gc_data.header == GAMECONTROLLER_STRUCT_HEADER
-            && gc_data.version == GAMECONTROLLER_STRUCT_VERSION
-        {
-            println!(
-                "[{src}] Secs Left: {}s | Score: {} - {} | State: {} | {} vs {}",
-                gc_data.secs_remaining,
-                gc_data.teams[0].score,
-                gc_data.teams[1].score,
-                gc_data.state,
-                gc_data.teams[0].team_number,
-                gc_data.teams[1].team_number
-            );
-        }
+    fn u16(&mut self) -> Option<u16> {
+        self.take().map(u16::from_le_bytes)
+    }
+
+    fn i16(&mut self) -> Option<i16> {
+        self.take().map(i16::from_le_bytes)
+    }
+
+    fn team(&mut self) -> Option<TeamInfo> {
+        Some(TeamInfo {
+            team_number: self.u8()?,
+            field_player_colour: self.u8()?,
+            goalkeeper_colour: self.u8()?,
+            goalkeeper: self.u8()?,
+            score: self.u8()?,
+            penalty_shot: self.u8()?,
+            single_shots: self.u16()?,
+            message_budget: self.u16()?,
+            players: (0..MAX_NUM_PLAYERS)
+                .map(|_| {
+                    Some(RobotInfo {
+                        penalty: self.u8()?,
+                        secs_till_unpenalised: self.u8()?,
+                        cautions: self.u8()?,
+                    })
+                })
+                .collect::<Option<_>>()?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn team_bytes(number: u8, score: u8) -> Vec<u8> {
+        let mut bytes = vec![number, 0, 1, 1, score, 0];
+        bytes.extend(3u16.to_le_bytes());
+        bytes.extend(1200u16.to_le_bytes());
+        bytes.extend([0u8; MAX_NUM_PLAYERS * 3]);
+        bytes
+    }
+
+    fn packet() -> Vec<u8> {
+        let mut bytes = GAMECONTROLLER_STRUCT_HEADER.to_vec();
+        bytes.extend([GAMECONTROLLER_STRUCT_VERSION, 7, 5, 0, 0, 0, 3, 0, 1, 12]);
+        bytes.extend(300i16.to_le_bytes());
+        bytes.extend((-5i16).to_le_bytes());
+        bytes.extend(team_bytes(12, 2));
+        bytes.extend(team_bytes(34, 1));
+        bytes
+    }
+
+    #[test]
+    fn parses_a_valid_packet() {
+        let data = GameControlData::parse(&packet()).expect("valid packet");
+        assert_eq!(data.packet_number, 7);
+        assert_eq!(data.state, 3);
+        assert!(data.first_half);
+        assert_eq!(data.secs_remaining, 300);
+        assert_eq!(data.secondary_time, -5);
+        assert_eq!(data.teams[0].team_number, 12);
+        assert_eq!(data.teams[0].score, 2);
+        assert_eq!(data.teams[0].message_budget, 1200);
+        assert_eq!(data.teams[1].team_number, 34);
+        assert_eq!(data.teams[1].players.len(), MAX_NUM_PLAYERS);
+    }
+
+    #[test]
+    fn rejects_truncated_packets() {
+        let bytes = packet();
+        assert!(GameControlData::parse(&bytes[..bytes.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn rejects_wrong_header_or_version() {
+        let mut bytes = packet();
+        bytes[0] = b'X';
+        assert!(GameControlData::parse(&bytes).is_none());
+
+        let mut bytes = packet();
+        bytes[4] = GAMECONTROLLER_STRUCT_VERSION + 1;
+        assert!(GameControlData::parse(&bytes).is_none());
     }
 }

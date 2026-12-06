@@ -1,124 +1,77 @@
+//! Command line definitions and dispatch.
+
+pub mod config;
 pub mod core;
 pub mod gc;
-pub mod git;
+pub mod init;
 
-use crate::SessionContext;
-use crate::views;
+use anyhow::Result;
 use clap::{Parser, Subcommand};
-use dialoguer::Confirm;
 
-#[derive(Parser)]
-#[command(name = "solo", version = "1.0", about = "An interactive CLI tool")]
+use crate::shell::Mode;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "solo",
+    version,
+    about = "Set up, develop and deploy SoloBots robots",
+    long_about = "Set up, develop and deploy SoloBots robots.\n\n\
+                  Run a command directly (`solo init`) or start `solo` without \
+                  arguments for an interactive session."
+)]
 pub struct Cli {
     #[command(subcommand)]
-    pub command: Option<Commands>,
+    pub command: Option<Command>,
 }
 
 #[derive(Subcommand, Debug, Clone)]
-pub enum Commands {
-    Init,   // init the whole system
+pub enum Command {
+    /// Check dependencies, clone the team repositories and remember where they are
+    Init(init::InitArgs),
+    /// Work with the solo-core robot software (no subcommand opens a core session)
     Core {
         #[command(subcommand)]
-        subcommand: Option<core::CoreCommands>,
+        command: Option<core::CoreCommand>,
     },
-    GC,
-    Exit, // Exit the interactive session
+    /// Listen for GameController packets and print the game state
+    #[command(name = "gc", visible_alias = "gamecontroller")]
+    Gc(gc::GcArgs),
+    /// Show the saved configuration and where it is stored
+    Config {
+        #[command(subcommand)]
+        command: Option<config::ConfigCommand>,
+    },
+    /// Leave the interactive session
+    #[command(visible_alias = "quit")]
+    Exit,
 }
 
-pub fn ask_confirm(prompt: &str, default_value: bool) -> bool {
-    Confirm::new()
-        .with_prompt(prompt)
-        .default(default_value)
-        .interact()
-        .unwrap_or(false) // Fallback if user cancels (e.g., Ctrl+C)
+/// What the interactive session should do after a command finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flow {
+    Continue,
+    Exit,
 }
 
-/// Where your routing logic lives
-pub fn execute_command(cmd: Commands, context: &mut SessionContext) -> bool {
-    match cmd {
-        Commands::Init => {
-            println!("✨ Solo System Initialization");
-
-            if ask_confirm("Check for system dependencies?", true) {
-                println!("🔍 Checking dependencies...");
-                if let Some(path) = views::path_functions::check_binary_exists("uv") {
-                    println!("✅ 'uv' is available at: {}", path.display());
-                } else {
-                    println!("❌ 'uv' could not be found.");
-                }
-
-                if let Some(path) = views::path_functions::check_binary_exists("git") {
-                    println!("✅ 'git' is available at: {}", path.display());
-                } else {
-                    println!("❌ 'git' could not be found.");
-                }
-                if let Some(path) = views::path_functions::check_binary_exists("npm") {
-                    println!("✅ 'npm' is available at: {}", path.display());
-                } else {
-                    println!("❌ 'npm' could not be found.");
-                }
-            } else {
-                println!("⏭️ Skipping dependency check.");
-            }
-            if ask_confirm("Clone Repos?", true) {
-                let mut picker = views::folder_picker::FolderPicker::new();
-
-                match picker.run() {
-                    Ok(Some(chosen_path)) => {
-                        println!("🔄 Repos will be cloned inside: {}", chosen_path.display());
-                        if let Err(e) =
-                            git::clone_and_run("git@github.com:SoloBots/solo-cli.git", &chosen_path)
-                        {
-                            eprintln!("❌ Error during setup: {}", e);
-                        }
-                        if let Err(e) = git::clone_and_run(
-                            "git@github.com:SoloBots/solo-docs.git",
-                            &chosen_path,
-                        ) {
-                            eprintln!("❌ Error during setup: {}", e);
-                        }
-                        if let Err(e) = git::clone_and_run(
-                            "git@github.com:SoloBots/solo-core-ros.git",
-                            &chosen_path,
-                        ) {
-                            eprintln!("❌ Error during setup: {}", e);
-                        }
-                        if let Err(e) = git::clone_and_run(
-                            "git@github.com:SoloBots/solo-core.git",
-                            &chosen_path,
-                        ) {
-                            eprintln!("❌ Error during setup: {}", e);
-                        }
-                        if let Err(e) = git::clone_and_run(
-                            "git@github.com:SoloBots/Network-Manager.git",
-                            &chosen_path,
-                        ) {
-                            eprintln!("❌ Error during setup: {}", e);
-                        }
-                        if let Err(e) = git::clone_and_run(
-                            "https://github.com/RoboCup-HumanoidSoccerLeague/GameController.git",
-                            &chosen_path,
-                        ) {
-                            eprintln!("❌ Error during setup: {}", e);
-                        }
-                    }
-                    Ok(None) => println!("Repo cloning cancelled."),
-                    Err(e) => eprintln!("System Picker Error: {}", e),
-                }
-            } else {
-                println!("⏭️ Skipping repo cloning");
-            }
-        }
-        Commands::Core { subcommand } => {
-            core::handle_core_command(subcommand, context);
-        }
-        Commands::GC => {
-            let _ = gc::receive();
-        }
-        Commands::Exit => {
-            println!("Goodbye!");
-            return false;
-        }
+/// Runs one command. `mode` is the interactive session mode, which some commands switch.
+pub fn run(command: Command, mode: &mut Mode) -> Result<Flow> {
+    match command {
+        Command::Init(args) => init::run(&args)?,
+        Command::Core { command } => core::run(command, mode)?,
+        Command::Gc(args) => gc::run(&args)?,
+        Command::Config { command } => config::run(command.unwrap_or_default())?,
+        Command::Exit => return Ok(Flow::Exit),
     }
-    true
+    Ok(Flow::Continue)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
 }

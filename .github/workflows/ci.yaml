@@ -27,10 +27,8 @@ jobs:
       run: cargo fmt --check
 
     - name: Run Clippy (Linter)
-      run: cargo clippy -- -D warnings
+      run: cargo clippy --all-targets -- -D warnings
 
     - name: Run Tests
-      run: cargo test --verbose
+      run: cargo test
 
-    - name: Quick Build Verification
-      run: cargo check
