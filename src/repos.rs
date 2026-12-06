@@ -136,6 +136,20 @@ pub fn expand_tilde(path: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Runs a git command inside `repo` and reports whether it exited successfully.
+/// Only a failure to start git is an error.
+pub fn git_succeeds(repo: &Path, args: &[&str]) -> Result<bool> {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .context("failed to run git, is it installed?")?;
+    Ok(status.success())
+}
+
 /// Expands a leading `~` and turns `path` into a clean absolute path.
 /// Fails if the path does not exist.
 pub fn resolve_path(path: &Path) -> Result<PathBuf> {

@@ -43,11 +43,11 @@ fn status() -> Result<()> {
     let branch = repos::git_output(path, &["status", "--short", "--branch"])?;
     println!("🔀 {branch}");
 
-    if repos::git_output(path, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_err() {
-        println!("📝 No commits yet");
-    } else {
+    if repos::git_succeeds(path, &["rev-parse", "--verify", "--quiet", "HEAD"])? {
         let last_commit = repos::git_output(path, &["log", "-1", "--format=%h %s (%cr)"])?;
         println!("📝 Last commit: {last_commit}");
+    } else {
+        println!("📝 No commits yet");
     }
     Ok(())
 }
