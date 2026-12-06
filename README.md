@@ -130,9 +130,43 @@ solo init --no-clone --repo solo-core=~/code/solo-core --repo solo-docs=~/code/s
 | `solo core status`         | Show where solo-core is checked out and its git state         |
 | `solo core compile-local`  | Build solo-core for this machine *(not implemented yet)*      |
 | `solo core compile-robot`  | Cross compile solo-core for the robot *(not implemented yet)* |
+| `solo robot init`          | Copy the robot files from solo-core to a robot over SSH        |
+| `solo robot check`         | Check which of those files are present on a robot             |
 | `solo gc [--port 3838]`    | Print the game state broadcast by a GameController            |
 
 Run `solo help <command>` for all options.
+
+### Setting up a robot
+
+`solo robot init` copies the files a robot needs (sounds, configs, the USB
+"brainwasher" script and its systemd/udev setup) from your solo-core checkout
+to a robot over SSH:
+
+```sh
+solo robot init --dry-run           # list what would be copied
+solo robot init -H 192.168.10.41    # asks for the password of `booster`
+solo robot check -H 192.168.10.41   # verify the files are there
+```
+
+The list of files lives in solo-core, in
+[`robot/files.toml`](https://github.com/SoloBots/solo-core/blob/main/robot/files.toml),
+not in this tool. That way the files always match the solo-core branch you
+have checked out, and adding a file to the robot needs no new release of
+`solo`. solo-core therefore has to be set up first (`solo init`).
+
+Files are uploaded to a temporary folder and then moved into place with
+`install`. Entries marked `root = true` and the `after` commands run through
+`sudo`, using the same password. Other options:
+
+| Flag                 | Effect                                                   |
+| -------------------- | -------------------------------------------------------- |
+| `-H, --host`         | Robot IP or hostname (asked for if omitted)              |
+| `-u, --user`         | SSH user, `booster` by default                           |
+| `-p, --port`         | SSH port, 22 by default                                  |
+| `-i, --identity`     | Log in with a private key instead of a password          |
+| `--dry-run`          | Only list the files (`init` only)                        |
+
+Set `SOLO_ROBOT_PASSWORD` to skip the password prompt in scripts.
 
 ### Interactive session
 
@@ -206,7 +240,9 @@ src/
 │   ├── init.rs
 │   ├── config.rs
 │   ├── core.rs
+│   ├── robot.rs       `solo robot init` and `check`
 │   └── gc.rs          GameController packet parser and listener
+├── robot/             solo-core file manifest and the SSH client
 └── ui/                prompts and the folder picker
 ```
 

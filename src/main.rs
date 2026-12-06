@@ -3,6 +3,7 @@
 mod commands;
 mod config;
 mod repos;
+mod robot;
 mod shell;
 mod ui;
 
