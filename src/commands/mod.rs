@@ -17,11 +17,6 @@ pub struct Cli {
 #[derive(Subcommand, Debug, Clone)]
 pub enum Commands {
     Init,   // init the whole system
-    Status, // Check the status of your solo session
-    Do {
-        item: String,
-    }, // Do an awesome action
-    Dashboard,
     Core {
         #[command(subcommand)]
         subcommand: Option<core::CoreCommands>,
@@ -112,18 +107,6 @@ pub fn execute_command(cmd: Commands, context: &mut SessionContext) -> bool {
                 }
             } else {
                 println!("⏭️ Skipping repo cloning");
-            }
-        }
-        Commands::Status => {
-            println!("✨ System status: Fully operational.");
-        }
-        Commands::Do { item } => {
-            println!("🚀 Doing action on: {}", item);
-        }
-        Commands::Dashboard => {
-            println!("Opening dashboard...");
-            if let Err(e) = views::dashboard::run() {
-                eprintln!("TUI Error: {}", e);
             }
         }
         Commands::Core { subcommand } => {
