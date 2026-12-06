@@ -23,7 +23,6 @@ pub const REPOS: &[Repo] = &[
     Repo::solobots("solo-cli", "This command line tool"),
     Repo::solobots("solo-docs", "Team documentation"),
     Repo::solobots("solo-core", "Monolithic robot control software"),
-    Repo::solobots("solo-core-ros", "ROS based robot control software"),
     Repo::solobots("Network-Manager", "Robot network configuration"),
     Repo {
         owner: "RoboCup-HumanoidSoccerLeague",
