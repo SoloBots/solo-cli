@@ -12,12 +12,10 @@ pub fn is_interactive() -> bool {
 }
 
 /// Asks for a line of text. An empty answer (or a cancelled prompt) returns `None`.
-pub fn input(prompt: &str, default: Option<&str>) -> Option<String> {
-    let mut input = Input::<String>::new().with_prompt(prompt).allow_empty(true);
-    if let Some(default) = default {
-        input = input.default(default.to_owned());
-    }
-    input
+pub fn input(prompt: &str) -> Option<String> {
+    Input::<String>::new()
+        .with_prompt(prompt)
+        .allow_empty(true)
         .interact_text()
         .ok()
         .map(|answer| answer.trim().to_owned())

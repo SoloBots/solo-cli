@@ -28,7 +28,7 @@ pub struct Cli {
 pub enum Command {
     /// Check dependencies, clone the team repositories and remember where they are
     Init(init::InitArgs),
-    /// Work with the solo-core robot software (no subcommand enters core mode)
+    /// Work with the solo-core robot software (no subcommand opens a core session)
     Core {
         #[command(subcommand)]
         command: Option<core::CoreCommand>,

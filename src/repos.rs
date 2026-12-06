@@ -77,9 +77,21 @@ pub fn known_names() -> String {
         .join(", ")
 }
 
-/// True if `path` is the root of a git working tree.
+/// True if `path` is the root of a git working tree that git itself can open.
+/// Linked worktrees (where `.git` is a file) are accepted.
 pub fn is_git_repo(path: &Path) -> bool {
-    path.join(".git").exists()
+    if !path.join(".git").exists() {
+        return false;
+    }
+    let (Ok(toplevel), Ok(path)) = (
+        git_output(path, &["rev-parse", "--show-toplevel"]),
+        path.canonicalize(),
+    ) else {
+        return false;
+    };
+    Path::new(&toplevel)
+        .canonicalize()
+        .is_ok_and(|toplevel| toplevel == path)
 }
 
 /// Runs `git clone <url> <dest>`, streaming git's output to the terminal.

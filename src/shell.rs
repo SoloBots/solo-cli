@@ -32,10 +32,10 @@ impl Mode {
     }
 }
 
-pub fn run() -> Result<()> {
+pub fn run(start: Mode) -> Result<()> {
     println!("Welcome to solo! Type `help` for commands, `exit` or Ctrl+D to leave.");
     let mut editor = DefaultEditor::new()?;
-    let mut mode = Mode::Main;
+    let mut mode = start;
 
     loop {
         let line = match editor.readline(mode.prompt()) {
@@ -49,7 +49,7 @@ pub fn run() -> Result<()> {
         }
         let _ = editor.add_history_entry(line);
 
-        let Some(words) = shlex::split(line) else {
+        let Some(words) = split_words(line) else {
             eprintln!("error: unmatched quote");
             continue;
         };
@@ -76,6 +76,17 @@ pub fn run() -> Result<()> {
     }
     println!("Goodbye!");
     Ok(())
+}
+
+/// Splits a command line into words, honouring quotes.
+fn split_words(line: &str) -> Option<Vec<String>> {
+    // shlex follows POSIX rules, where `\` escapes the next character. On Windows that
+    // would mangle paths like `C:\Users\robot`, so treat backslashes literally there.
+    if cfg!(windows) {
+        shlex::split(&line.replace('\\', "\\\\"))
+    } else {
+        shlex::split(line)
+    }
 }
 
 fn is_exit(words: &[String]) -> bool {

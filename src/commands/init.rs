@@ -89,7 +89,8 @@ const DEPENDENCIES: &[(&str, &str)] = &[
 
 pub fn run(args: &InitArgs) -> Result<()> {
     let interactive = !args.yes && ui::is_interactive();
-    let mut config = Config::load()?;
+    let original = Config::load()?;
+    let mut config = original.clone();
     let mut failures = Vec::new();
 
     println!("✨ Solo setup\n");
@@ -110,13 +111,20 @@ pub fn run(args: &InitArgs) -> Result<()> {
             } else {
                 Protocol::Ssh
             };
-            failures = setup_workspace(&mut config, &workspace, protocol, &skip)?;
+            match setup_workspace(&mut config, &workspace, protocol, &skip) {
+                Ok(failed) => failures = failed,
+                Err(err) => {
+                    // Keep the `--repo` registrations made before the workspace failed.
+                    config.save_changes(&original)?;
+                    return Err(err);
+                }
+            }
         }
         Plan::RegisterExisting => prompt_for_existing(&mut config),
         Plan::Nothing => {}
     }
 
-    let path = config.save()?;
+    let path = config.save_changes(&original)?;
     println!("\n📦 Repositories");
     print_repo_table(&config);
     println!("\n💾 Saved to {}", path.display());
@@ -266,14 +274,13 @@ fn setup_workspace(
 
 /// Asks for the location of each repository the user cloned by hand.
 fn prompt_for_existing(config: &mut Config) {
-    println!("Enter the folder of each repository. Leave empty to skip.");
+    println!("Enter the folder of each repository. Leave empty to skip or keep the current one.");
     for repo in repos::REPOS {
-        let current = config.repo_path(repo.name).map(|p| p.display().to_string());
-        loop {
-            let prompt = format!("{} ({})", repo.name, repo.description);
-            let Some(answer) = ui::input(&prompt, current.as_deref()) else {
-                break;
-            };
+        let prompt = match config.repo_path(repo.name) {
+            Some(current) => format!("{} (currently {})", repo.name, current.display()),
+            None => format!("{} ({})", repo.name, repo.description),
+        };
+        while let Some(answer) = ui::input(&prompt) {
             match register(config, repo, Path::new(&answer)) {
                 Ok(()) => break,
                 Err(err) => eprintln!("  ❌ {err:#}"),

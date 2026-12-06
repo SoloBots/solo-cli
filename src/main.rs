@@ -10,15 +10,17 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-use commands::Cli;
+use commands::{Cli, Command};
 use shell::Mode;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
     let result = match cli.command {
+        None => shell::run(Mode::Main),
+        // `solo core` on its own opens an interactive session in core mode.
+        Some(Command::Core { command: None }) => shell::run(Mode::Core),
         Some(command) => commands::run(command, &mut Mode::Main).map(|_| ()),
-        None => shell::run(),
     };
 
     match result {

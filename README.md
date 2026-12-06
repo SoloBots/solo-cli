@@ -36,9 +36,14 @@ one for your system, rename it to `solo` (`solo.exe` on Windows), make it
 executable and put it somewhere on your `PATH`:
 
 ```sh
+mkdir -p ~/.local/bin
 chmod +x solo-linux-amd64
 mv solo-linux-amd64 ~/.local/bin/solo
 ```
+
+Make sure `~/.local/bin` is on your `PATH` (most Linux distributions add it
+automatically once the folder exists; otherwise add
+`export PATH="$HOME/.local/bin:$PATH"` to your shell profile).
 
 ### From source
 
@@ -62,8 +67,10 @@ solo init
 want to set up the repositories:
 
 * **Clone them into a folder.** A folder picker opens. Every repository that
-  isn't there yet is cloned into the chosen folder. Repositories that are
-  already cloned there are reused.
+  isn't set up yet is cloned into the chosen folder. Repositories that are
+  already cloned there are reused. A repository that is already registered
+  somewhere else keeps its registration; use
+  `solo init --repo solo-core=/new/path/solo-core` to move it.
 * **Use repositories I already cloned.** You are asked for the folder of each
   repository. Leave an answer empty to skip it.
 
@@ -141,7 +148,8 @@ solo (core)> back
 solo> exit
 ```
 
-Typing a command group on its own (like `core`) enters that group, so
+`solo core` opens the session directly in core mode. Typing a command group
+on its own (like `core`) enters that group, so
 following commands don't need the prefix. `back` returns to the main prompt and
 `exit`, `quit` or Ctrl+D leave the session.
 

@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -67,24 +67,44 @@ impl Config {
         }
     }
 
-    /// Writes the config to its default location and returns that path.
-    pub fn save(&self) -> Result<PathBuf> {
-        let path = Self::path()?;
-        self.save_to(&path)?;
-        Ok(path)
-    }
-
     pub fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
         let text = toml::to_string_pretty(self).context("failed to serialize config")?;
-        // Write to a temporary file first so a crash never leaves a half-written config.
-        let tmp = path.with_extension("toml.tmp");
-        fs::write(&tmp, text).with_context(|| format!("failed to write {}", tmp.display()))?;
-        fs::rename(&tmp, path).with_context(|| format!("failed to write {}", path.display()))?;
+        // Write to a uniquely named temporary file and rename it into place, so a crash or a
+        // second `solo` process never leaves a half-written config behind.
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)
+            .with_context(|| format!("failed to create a temporary file in {}", dir.display()))?;
+        tmp.write_all(text.as_bytes())
+            .with_context(|| format!("failed to write {}", tmp.path().display()))?;
+        tmp.persist(path)
+            .with_context(|| format!("failed to write {}", path.display()))?;
         Ok(())
+    }
+
+    /// Saves the changes made since `original` was loaded on top of the config that is on
+    /// disk now. Entries that another `solo` process saved in the meantime are kept.
+    pub fn save_changes(&self, original: &Config) -> Result<PathBuf> {
+        let path = Self::path()?;
+        let mut latest = Self::load_from(&path)?;
+        latest.apply_changes(original, self);
+        latest.save_to(&path)?;
+        Ok(path)
+    }
+
+    /// Applies every difference between `original` and `updated` to `self`.
+    fn apply_changes(&mut self, original: &Config, updated: &Config) {
+        if updated.workspace != original.workspace {
+            self.workspace.clone_from(&updated.workspace);
+        }
+        for (name, path) in &updated.repos {
+            if original.repos.get(name) != Some(path) {
+                self.repos.insert(name.clone(), path.clone());
+            }
+        }
     }
 
     /// Local path of a repository, if it has been registered.
@@ -153,6 +173,27 @@ mod tests {
         config.save_to(&path).unwrap();
 
         assert_eq!(Config::load_from(&path).unwrap(), config);
+    }
+
+    #[test]
+    fn apply_changes_keeps_entries_saved_by_others() {
+        let original = Config::default();
+        let mut updated = original.clone();
+        updated.set_repo("solo-core", PathBuf::from("/mine/solo-core"));
+
+        // Another process registered solo-docs while we were busy.
+        let mut on_disk = Config::default();
+        on_disk.set_repo("solo-docs", PathBuf::from("/theirs/solo-docs"));
+        on_disk.apply_changes(&original, &updated);
+
+        assert_eq!(
+            on_disk.repo_path("solo-core"),
+            Some(Path::new("/mine/solo-core"))
+        );
+        assert_eq!(
+            on_disk.repo_path("solo-docs"),
+            Some(Path::new("/theirs/solo-docs"))
+        );
     }
 
     #[test]
