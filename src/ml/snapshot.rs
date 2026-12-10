@@ -34,6 +34,10 @@ pub fn create(repo: &Path, exclude: &[String]) -> Result<Snapshot> {
         if path.split('/').next() == Some(PULLED_DIR) || filter.is_excluded(&path) {
             continue;
         }
+        // A tracked folder replaced by a symlink would make us read files outside the repo.
+        if let Some(dir) = symlinked_parent(repo, &path)? {
+            bail!("cannot upload {path}: its folder {dir} is a symlink");
+        }
         // Tracked files that were deleted locally are still listed by git.
         match fs::symlink_metadata(repo.join(&path)) {
             Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => files.push(path),
@@ -54,6 +58,26 @@ pub fn create(repo: &Path, exclude: &[String]) -> Result<Snapshot> {
         archive,
         git_sha: git_sha(repo)?,
     })
+}
+
+/// The first parent folder of `path` (inside `repo`) that is a symlink, if any.
+fn symlinked_parent(repo: &Path, path: &str) -> Result<Option<String>> {
+    let mut parts: Vec<&str> = path.split('/').collect();
+    parts.pop();
+    let mut dir = String::new();
+    for part in parts {
+        if !dir.is_empty() {
+            dir.push('/');
+        }
+        dir.push_str(part);
+        match fs::symlink_metadata(repo.join(&dir)) {
+            Ok(meta) if meta.file_type().is_symlink() => return Ok(Some(dir)),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err).with_context(|| format!("could not read {dir}")),
+        }
+    }
+    Ok(None)
 }
 
 /// Tracked files plus new files that are not ignored, exactly as git names them.
@@ -278,5 +302,23 @@ mod tests {
             names.push(name);
         }
         assert_eq!(names, snapshot.files);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_tracked_files_behind_a_symlinked_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        fs::create_dir_all(root.join("tracked")).unwrap();
+        fs::write(root.join("tracked/file.txt"), "original").unwrap();
+        git(root, &["add", "."]);
+        fs::remove_dir_all(root.join("tracked")).unwrap();
+        fs::write(outside.path().join("file.txt"), "outside").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("tracked")).unwrap();
+
+        let err = create(root, &[]).err().expect("must refuse").to_string();
+        assert!(err.contains("tracked is a symlink"), "{err}");
     }
 }
