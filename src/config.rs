@@ -31,6 +31,48 @@ pub struct Config {
     pub workspace: Option<PathBuf>,
     /// Local checkout of each repository, keyed by repository name.
     pub repos: BTreeMap<String, PathBuf>,
+    /// Login and folders on the HPC cluster, used by `solo ml`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hpc: Option<HpcConfig>,
+}
+
+/// The `[hpc]` table: where `solo ml` submits training jobs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HpcConfig {
+    /// SSH login node, e.g. `slurm-login.hpc-service.hu-berlin.de`.
+    pub host: String,
+    /// User name on the cluster.
+    pub user: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    /// Private key to log in with. Without it the SSH agent and the default keys in ~/.ssh are tried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<PathBuf>,
+    /// Folder on the cluster (on lustre) that holds runs, caches and datasets.
+    pub root: String,
+    /// uv's package cache on the cluster. Defaults to `<root>/uv_cache`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uv_cache_dir: Option<String>,
+    /// Run `uv sync` on the login node before submitting, for compute nodes without internet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sync_on_login: bool,
+    /// Extra environment variables for every job, e.g. `MLFLOW_TRACKING_URI`.
+    /// Put secrets in `~/.config/solo-ml/env` on the cluster instead.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+impl HpcConfig {
+    pub fn uv_cache_dir(&self) -> String {
+        self.uv_cache_dir
+            .clone()
+            .unwrap_or_else(|| format!("{}/uv_cache", self.root.trim_end_matches('/')))
+    }
 }
 
 impl Config {
@@ -100,6 +142,9 @@ impl Config {
         if updated.workspace != original.workspace {
             self.workspace.clone_from(&updated.workspace);
         }
+        if updated.hpc != original.hpc {
+            self.hpc.clone_from(&updated.hpc);
+        }
         for (name, path) in &updated.repos {
             if original.repos.get(name) != Some(path) {
                 self.repos.insert(name.clone(), path.clone());
@@ -129,6 +174,23 @@ impl Config {
             );
         }
         Ok(path)
+    }
+
+    /// The `[hpc]` table, or an error that shows how to write one.
+    pub fn require_hpc(&self) -> Result<&HpcConfig> {
+        self.hpc.as_ref().with_context(|| {
+            format!(
+                "the HPC cluster is not set up yet.\n\
+                 Run `solo ml setup`, or add this to {}:\n\n\
+                 [hpc]\n\
+                 host = \"slurm-login.hpc-service.hu-berlin.de\"\n\
+                 user = \"<your cluster user>\"\n\
+                 root = \"/lustre/<group>/<user>/solo-ml\"",
+                Self::path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "config.toml".into())
+            )
+        })
     }
 
     pub fn set_repo(&mut self, name: impl Into<String>, path: PathBuf) {
@@ -203,6 +265,44 @@ mod tests {
             err.to_string()
                 .contains("solo init --repo solo-core=<path>")
         );
+    }
+
+    #[test]
+    fn hpc_table_round_trips_and_defaults() {
+        let text = r#"
+            [hpc]
+            host = "login.example.org"
+            user = "me"
+            root = "/lustre/me/solo-ml/"
+            [hpc.env]
+            MLFLOW_TRACKING_URI = "https://mlflow.example.org"
+        "#;
+        let config: Config = toml::from_str(text).unwrap();
+        let hpc = config.require_hpc().unwrap();
+        assert_eq!(hpc.port, 22);
+        assert_eq!(hpc.uv_cache_dir(), "/lustre/me/solo-ml/uv_cache");
+        assert!(!hpc.sync_on_login);
+        let again: Config = toml::from_str(&toml::to_string_pretty(&config).unwrap()).unwrap();
+        assert_eq!(again, config);
+    }
+
+    #[test]
+    fn apply_changes_saves_the_hpc_table() {
+        let original = Config::default();
+        let mut updated = original.clone();
+        updated.hpc = Some(HpcConfig {
+            host: "h".into(),
+            user: "u".into(),
+            port: 22,
+            identity: None,
+            root: "/r".into(),
+            uv_cache_dir: None,
+            sync_on_login: false,
+            env: BTreeMap::new(),
+        });
+        let mut on_disk = Config::default();
+        on_disk.apply_changes(&original, &updated);
+        assert_eq!(on_disk.hpc, updated.hpc);
     }
 
     #[test]

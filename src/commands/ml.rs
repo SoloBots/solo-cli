@@ -1,0 +1,986 @@
+//! `solo ml`: run the training tasks of solo-ml on the HPC cluster.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Subcommand};
+
+use crate::config::{Config, HpcConfig};
+use crate::ml::runs::{self, CleanRules, LOG_FILE, Listing, MARKER_FILE, Marker, Run, SCRIPT_FILE};
+use crate::ml::task::{self, RunSettings};
+use crate::ml::{is_safe_remote_path, snapshot};
+use crate::repos;
+use crate::robot::ssh::{Auth, HostKeys, Session, quote};
+use crate::ui;
+
+const ML_REPO: &str = "solo-ml";
+/// Upload size above which `solo ml run` warns that something big is not excluded.
+const LARGE_UPLOAD: usize = 50 * 1024 * 1024;
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum MlCommand {
+    /// Save the cluster login and folders in config.toml
+    Setup(SetupArgs),
+    /// Log in to the cluster and check that Slurm, uv and the run folder work
+    Check,
+    /// List the tasks in your solo-ml checkout
+    List,
+    /// Upload a snapshot of solo-ml and submit a task as a Slurm job
+    Run(RunArgs),
+    /// Show runs on the cluster and the state of their jobs
+    Status(StatusArgs),
+    /// Print the log of a run
+    Logs(LogsArgs),
+    /// Cancel the Slurm job of a run
+    Cancel(TargetArgs),
+    /// Download the files of a run
+    Pull(PullArgs),
+    /// Delete old finished runs from the cluster (never active jobs)
+    Clean(CleanArgs),
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub struct SetupArgs {
+    /// SSH login node
+    #[arg(long)]
+    pub host: Option<String>,
+    /// User name on the cluster
+    #[arg(long)]
+    pub user: Option<String>,
+    /// Folder on the cluster for runs, caches and datasets (on lustre)
+    #[arg(long)]
+    pub root: Option<String>,
+    /// uv package cache on the cluster
+    #[arg(long)]
+    pub uv_cache_dir: Option<String>,
+    /// Private key for the cluster (default: SSH agent, then ~/.ssh/id_*)
+    #[arg(long, value_name = "FILE")]
+    pub identity: Option<PathBuf>,
+    /// MLflow tracking server, exported to every job as MLFLOW_TRACKING_URI
+    #[arg(long, value_name = "URL")]
+    pub mlflow_uri: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+#[command(after_help = "\
+Everything after `--` is appended to the task's command, e.g.
+  solo ml run yolo-ball-dummy -- --epochs 10
+
+The run gets its own folder <root>/runs/<task>/<date>-<commit>/ on the cluster with a
+copy of your solo-ml checkout (including uncommitted changes, minus .gitignore'd files),
+the rendered job.sbatch and the job's train.log.")]
+pub struct RunArgs {
+    /// Task name (see `solo ml list`)
+    pub task: String,
+    /// Extra arguments for the task's command
+    #[arg(last = true)]
+    pub args: Vec<String>,
+    /// Show the job script and the files that would be uploaded, without connecting
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Override the time limit, e.g. 04:00:00
+    #[arg(long)]
+    pub time: Option<String>,
+    /// Override the partition
+    #[arg(long)]
+    pub partition: Option<String>,
+    /// Override the number of GPUs
+    #[arg(long)]
+    pub gpus: Option<u32>,
+    /// Run `uv sync` on the login node before submitting (for compute nodes without internet)
+    #[arg(long)]
+    pub sync: bool,
+    /// Follow the log after submitting (Ctrl+C stops following, not the job)
+    #[arg(short, long)]
+    pub follow: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct StatusArgs {
+    /// Only show runs of this task
+    pub task: Option<String>,
+    /// Show every run instead of the newest 15
+    #[arg(short, long)]
+    pub all: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+#[command(after_help = "\
+A run is either <task>/<run id> (a unique prefix of the run id is enough), a task name
+for its newest run, or a Slurm job id. Without it the newest run is used.")]
+pub struct TargetArgs {
+    /// Run, task or job id (default: the newest run)
+    pub run: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct LogsArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    /// Keep printing new lines (Ctrl+C stops following, not the job)
+    #[arg(short, long)]
+    pub follow: bool,
+    /// Number of lines to show
+    #[arg(short = 'n', long, default_value_t = 100)]
+    pub lines: u32,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct PullArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    /// Only download these paths, relative to the run folder (repeatable)
+    #[arg(short, long = "path", value_name = "PATH")]
+    pub paths: Vec<String>,
+    /// Local folder (default: <solo-ml>/pulled/<task>/<run id>)
+    #[arg(long, value_name = "DIR")]
+    pub to: Option<PathBuf>,
+}
+
+#[derive(Args, Debug, Clone)]
+#[command(after_help = "\
+A run is removed only if its job is no longer pending or running in Slurm, it started
+longer ago than --older-than, and it is not one of the --keep newest runs of its task.
+Runs whose upload or submission failed count as finished.")]
+pub struct CleanArgs {
+    /// Only clean runs of this task
+    pub task: Option<String>,
+    /// Only remove runs that started at least this long ago (e.g. 12h, 7d, 2w)
+    #[arg(long, default_value = "7d")]
+    pub older_than: String,
+    /// Always keep this many of the newest runs of each task
+    #[arg(long, default_value_t = 1)]
+    pub keep: usize,
+    /// Only delete the runs' Python environments (.venv), keep logs and outputs
+    #[arg(long)]
+    pub venv_only: bool,
+    /// Show what would be removed without deleting anything
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Don't ask for confirmation
+    #[arg(short, long)]
+    pub yes: bool,
+}
+
+pub fn run(command: MlCommand) -> Result<()> {
+    match command {
+        MlCommand::Setup(args) => setup(args),
+        MlCommand::List => list(),
+        MlCommand::Run(args) => submit(&args),
+        MlCommand::Check => with_cluster(async |c| check(c).await),
+        MlCommand::Status(args) => with_cluster(async |c| status(c, &args).await),
+        MlCommand::Logs(args) => with_cluster(async |c| logs(c, &args).await),
+        MlCommand::Cancel(args) => with_cluster(async |c| cancel(c, &args).await),
+        MlCommand::Pull(args) => with_cluster(async |c| pull(c, &args).await),
+        MlCommand::Clean(args) => with_cluster(async |c| clean(c, &args).await),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Local commands
+
+fn ml_repo(config: &Config) -> Result<&Path> {
+    config.require_repo(ML_REPO)
+}
+
+fn list() -> Result<()> {
+    let config = Config::load()?;
+    let repo = ml_repo(&config)?;
+    let tasks = task::discover(repo)?;
+    if tasks.is_empty() {
+        println!("No tasks in {}/{}/", repo.display(), task::TASKS_DIR);
+        return Ok(());
+    }
+    let width = tasks
+        .iter()
+        .flatten()
+        .map(|t| t.name.len())
+        .max()
+        .unwrap_or(0);
+    for task in tasks {
+        match task {
+            Ok(task) => {
+                let s = &task.slurm;
+                println!(
+                    "  {:width$}  {}  [{} · {} · {} GPU · {} CPU · {}]",
+                    task.name, task.description, s.partition, s.time, s.gpus, s.cpus, s.mem
+                );
+            }
+            Err(err) => println!("  ⚠️  {err:#}"),
+        }
+    }
+    Ok(())
+}
+
+fn setup(args: SetupArgs) -> Result<()> {
+    let original = Config::load()?;
+    let mut config = original.clone();
+    let old = original.hpc.clone();
+    let interactive = ui::is_interactive();
+
+    let ask = |prompt: &str, given: Option<String>, default: Option<String>| -> Result<String> {
+        if let Some(value) = given {
+            return Ok(value);
+        }
+        if interactive {
+            let prompt = match &default {
+                Some(d) => format!("{prompt} [{d}]"),
+                None => prompt.to_owned(),
+            };
+            if let Some(answer) = ui::input(&prompt) {
+                return Ok(answer);
+            }
+        }
+        default.with_context(|| format!("{prompt}: no value given"))
+    };
+
+    let host = ask(
+        "Cluster login node",
+        args.host,
+        Some(old.as_ref().map_or_else(
+            || "slurm-login.hpc-service.hu-berlin.de".to_owned(),
+            |h| h.host.clone(),
+        )),
+    )?;
+    let user = ask(
+        "Cluster user",
+        args.user,
+        old.as_ref().map(|h| h.user.clone()),
+    )?;
+    let root = ask(
+        "Folder for solo ml on the cluster",
+        args.root,
+        Some(old.as_ref().map_or_else(
+            || format!("/lustre/informatik/{user}/solo-ml"),
+            |h| h.root.clone(),
+        )),
+    )?;
+    let root = root.trim_end_matches('/').to_owned();
+    let default_cache = old
+        .as_ref()
+        .and_then(|h| h.uv_cache_dir.clone())
+        .unwrap_or_else(|| match root.rsplit_once('/') {
+            Some((parent, _)) if !parent.is_empty() => format!("{parent}/uv_cache"),
+            _ => format!("{root}/uv_cache"),
+        });
+    let uv_cache_dir = ask(
+        "uv cache on the cluster",
+        args.uv_cache_dir,
+        Some(default_cache),
+    )?;
+    for path in [&root, &uv_cache_dir] {
+        if !is_safe_remote_path(path) {
+            bail!("`{path}` must be an absolute path of letters, digits, `/`, `-`, `_` and `.`");
+        }
+    }
+
+    let mut env = old.as_ref().map(|h| h.env.clone()).unwrap_or_default();
+    let old_uri = env.get("MLFLOW_TRACKING_URI").cloned();
+    let uri = match args.mlflow_uri {
+        Some(uri) => Some(uri),
+        None if interactive => {
+            let prompt = match &old_uri {
+                Some(uri) => format!("MLflow tracking URI [{uri}]"),
+                None => "MLflow tracking URI (empty to skip)".to_owned(),
+            };
+            ui::input(&prompt).or(old_uri)
+        }
+        None => old_uri,
+    };
+    match uri {
+        Some(uri) if !uri.is_empty() => {
+            env.insert("MLFLOW_TRACKING_URI".to_owned(), uri);
+        }
+        _ => {
+            env.remove("MLFLOW_TRACKING_URI");
+        }
+    }
+
+    config.hpc = Some(HpcConfig {
+        host,
+        user,
+        port: old.as_ref().map_or(22, |h| h.port),
+        identity: args
+            .identity
+            .or_else(|| old.as_ref().and_then(|h| h.identity.clone())),
+        root,
+        uv_cache_dir: Some(uv_cache_dir),
+        sync_on_login: old.as_ref().is_some_and(|h| h.sync_on_login),
+        env,
+    });
+    let path = config.save_changes(&original)?;
+    println!("✅ Saved the cluster settings to {}", path.display());
+    println!(
+        "   Put MLflow credentials (MLFLOW_TRACKING_USERNAME=..., MLFLOW_TRACKING_PASSWORD=...)\n   \
+         in ~/.config/solo-ml/env on the cluster, never in config.toml or the repository.\n   \
+         Run `solo ml check` to test the connection."
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// Connecting
+
+/// Login data and an open session to the cluster.
+struct Cluster {
+    hpc: HpcConfig,
+    session: Session,
+}
+
+impl Cluster {
+    fn root(&self) -> &str {
+        self.hpc.root.trim_end_matches('/')
+    }
+
+    async fn sh(&self, script: &str) -> Result<crate::robot::ssh::Output> {
+        self.session
+            .exec(&format!("bash -c {}", quote(script)), None)
+            .await
+    }
+
+    async fn listing(&self) -> Result<Listing> {
+        let output = self
+            .sh(&runs::listing_script(self.root()))
+            .await?
+            .check("listing runs")?;
+        runs::parse_listing(&output.stdout)
+    }
+
+    /// Runs `script` and shows its output as it arrives.
+    async fn stream(&self, script: &str, stdin: Option<&[u8]>) -> Result<u32> {
+        self.session
+            .exec_streaming(
+                &format!("bash -c {}", quote(script)),
+                stdin,
+                &mut io::stdout(),
+                &mut io::stderr(),
+            )
+            .await
+    }
+}
+
+fn hpc_config(config: &Config) -> Result<HpcConfig> {
+    let hpc = config.require_hpc()?.clone();
+    if !is_safe_remote_path(hpc.root.trim_end_matches('/')) {
+        bail!(
+            "[hpc] root = {:?} must be an absolute path of letters, digits, `/`, `-`, `_` and `.`",
+            hpc.root
+        );
+    }
+    if !is_safe_remote_path(&hpc.uv_cache_dir()) {
+        bail!(
+            "[hpc] uv_cache_dir = {:?} is not a safe absolute path",
+            hpc.uv_cache_dir()
+        );
+    }
+    Ok(hpc)
+}
+
+/// The ways of logging in to try, in order.
+fn auth_methods(hpc: &HpcConfig) -> Result<Vec<Auth>> {
+    if let Some(identity) = &hpc.identity {
+        let path = repos::expand_tilde(identity)?;
+        return Ok(vec![key_auth(path)?]);
+    }
+    let mut methods = vec![Auth::Agent];
+    if let Some(home) = dirs::home_dir() {
+        for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
+            let path = home.join(".ssh").join(name);
+            if path.is_file() {
+                // A default key that cannot be unlocked is skipped, the agent may have it.
+                if let Ok(auth) = key_auth(path) {
+                    methods.push(auth);
+                }
+            }
+        }
+    }
+    Ok(methods)
+}
+
+/// Loads a key, asking for its passphrase if it is encrypted.
+fn key_auth(path: PathBuf) -> Result<Auth> {
+    match russh::keys::load_secret_key(&path, None) {
+        Ok(_) => Ok(Auth::Key {
+            path,
+            passphrase: None,
+        }),
+        Err(russh::keys::Error::KeyIsEncrypted) => {
+            if !ui::is_interactive() {
+                bail!("{} is encrypted, load it into ssh-agent", path.display());
+            }
+            let passphrase = ui::password(&format!("Passphrase for {}", path.display()))
+                .context("no passphrase given")?;
+            Ok(Auth::Key {
+                path,
+                passphrase: Some(passphrase),
+            })
+        }
+        Err(err) => Err(err).with_context(|| format!("could not load SSH key {}", path.display())),
+    }
+}
+
+async fn connect(hpc: HpcConfig) -> Result<Cluster> {
+    let methods = auth_methods(&hpc)?;
+    eprintln!("🔌 Connecting to {}@{}", hpc.user, hpc.host);
+    let session = Session::connect_with(&hpc.host, hpc.port, &hpc.user, &methods, HostKeys::KnownHosts)
+        .await
+        .with_context(|| {
+            format!(
+                "could not log in to {}. solo uses your SSH agent, ~/.ssh/id_ed25519 / id_ecdsa / id_rsa, \
+                 or `identity` in [hpc]; jump hosts from ~/.ssh/config are not supported",
+                hpc.host
+            )
+        })?;
+    Ok(Cluster { hpc, session })
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to start the async runtime")
+}
+
+/// Connects, runs `action` and disconnects.
+fn with_cluster<F>(action: F) -> Result<()>
+where
+    F: AsyncFnOnce(&Cluster) -> Result<()>,
+{
+    let config = Config::load()?;
+    let hpc = hpc_config(&config)?;
+    runtime()?.block_on(async move {
+        let cluster = connect(hpc).await?;
+        let result = action(&cluster).await;
+        let _ = cluster.session.close().await;
+        result
+    })
+}
+
+// ---------------------------------------------------------------------------------------
+// Cluster commands
+
+async fn check(cluster: &Cluster) -> Result<()> {
+    let root = quote(cluster.root());
+    let cache = quote(&cluster.hpc.uv_cache_dir());
+    let script = format!(
+        r#"export PATH="$HOME/.local/bin:$PATH"
+echo "host     $(hostname)"
+printf 'sbatch   '; command -v sbatch || echo "missing"
+printf 'squeue   '; command -v squeue || echo "missing"
+printf 'uv       '; (command -v uv && uv --version) | tr '\n' ' '; command -v uv >/dev/null || printf 'missing (install: curl -LsSf https://astral.sh/uv/install.sh | sh)'; echo
+mkdir -p {root}/runs {cache} && touch {root}/.solo-write-test && rm {root}/.solo-write-test && echo "root     {root_shown} is writable" || echo "root     {root_shown} is NOT writable"
+[ -f "$HOME/.config/solo-ml/env" ] && echo "secrets  ~/.config/solo-ml/env found" || echo "secrets  no ~/.config/solo-ml/env (only needed if MLflow wants a login)"
+squeue -h -u "$USER" | wc -l | sed 's/^/jobs     /'
+"#,
+        root_shown = cluster.root()
+    );
+    let status = cluster.stream(&script, None).await?;
+    if status != 0 {
+        bail!("the check script failed (exit status {status})");
+    }
+    match cluster.hpc.env.get("MLFLOW_TRACKING_URI") {
+        Some(uri) => println!("mlflow   {uri}"),
+        None => println!(
+            "mlflow   no MLFLOW_TRACKING_URI in [hpc.env], runs log to mlruns/ in the run folder"
+        ),
+    }
+    Ok(())
+}
+
+fn submit(args: &RunArgs) -> Result<()> {
+    let config = Config::load()?;
+    let repo = ml_repo(&config)?.to_path_buf();
+    let mut task = task::load(&repo, &args.task)?;
+    if let Some(time) = &args.time {
+        task.slurm.time = time.clone();
+    }
+    if let Some(partition) = &args.partition {
+        task.slurm.partition = partition.clone();
+    }
+    if let Some(gpus) = args.gpus {
+        task.slurm.gpus = gpus;
+    }
+
+    let snapshot = snapshot::create(&repo, &task.exclude)?;
+    let size = snapshot.archive.len();
+    let started = runs::now();
+    let run_id = format!("{}-{}", runs::stamp(started), snapshot.git_sha);
+
+    let hpc = if args.dry_run {
+        config.hpc.clone().unwrap_or_else(|| HpcConfig {
+            host: "<host>".into(),
+            user: "<user>".into(),
+            port: 22,
+            identity: None,
+            root: "/lustre/<you>/solo-ml".into(),
+            uv_cache_dir: None,
+            sync_on_login: false,
+            env: BTreeMap::new(),
+        })
+    } else {
+        hpc_config(&config)?
+    };
+    let root = hpc.root.trim_end_matches('/').to_owned();
+    let run_dir = runs::run_dir(&root, &task.name, &run_id);
+    let uv_cache_dir = hpc.uv_cache_dir();
+
+    let mut command = task.command.clone();
+    for arg in &args.args {
+        command.push(' ');
+        command.push_str(&shlex::try_quote(arg).context("arguments cannot contain NUL bytes")?);
+    }
+    let mut env = hpc.env.clone();
+    for key in env.keys() {
+        task::check_env_name(key).context("in [hpc.env] of config.toml")?;
+    }
+    env.extend(task.env.clone());
+
+    let template = fs::read_to_string(&task.template)
+        .with_context(|| format!("could not read {}", task.template.display()))?;
+    let script = task::render(
+        &template,
+        &RunSettings {
+            task: &task,
+            run_id: &run_id,
+            run_dir: &run_dir,
+            root: &root,
+            uv_cache_dir: &uv_cache_dir,
+            git_sha: &snapshot.git_sha,
+            command: &command,
+            env,
+            slurm: task.slurm.clone(),
+        },
+    )?;
+
+    println!(
+        "📦 {} file(s), {} compressed, commit {}",
+        snapshot.files.len(),
+        human_size(size as u64),
+        snapshot.git_sha
+    );
+    if size > LARGE_UPLOAD {
+        println!("⚠️  That is a lot. Add big files to .gitignore or [files] exclude in task.toml.");
+    }
+
+    if args.dry_run {
+        println!("\nFiles:");
+        for file in &snapshot.files {
+            println!("  {file}");
+        }
+        println!("\nRun folder: {run_dir}\n\n{SCRIPT_FILE}:\n{script}");
+        return Ok(());
+    }
+
+    let marker = Marker {
+        task: task.name.clone(),
+        run_id: run_id.clone(),
+        job_id: String::new(),
+        submitted: started,
+        git_sha: snapshot.git_sha.clone(),
+        command: command.clone(),
+        exit_code: None,
+    };
+    let sync = args.sync || hpc.sync_on_login;
+    let follow = args.follow;
+    let task_dir = task.dir.clone();
+
+    runtime()?.block_on(async move {
+        let cluster = connect(hpc).await?;
+        let result = upload_and_submit(
+            &cluster,
+            &run_dir,
+            &task_dir,
+            &snapshot.archive,
+            &script,
+            marker,
+            sync,
+        )
+        .await;
+        let result = match result {
+            Ok(job_id) => {
+                println!(
+                    "\n✅ Submitted {}/{run_id} as Slurm job {job_id}",
+                    task.name
+                );
+                println!("   Log:    solo ml logs {} -f", task.name);
+                println!("   Status: solo ml status {}", task.name);
+                if follow {
+                    follow_log(&cluster, &run_dir, 50).await.map(|_| ())
+                } else {
+                    Ok(())
+                }
+            }
+            Err(err) => Err(err),
+        };
+        let _ = cluster.session.close().await;
+        result
+    })
+}
+
+async fn upload_and_submit(
+    cluster: &Cluster,
+    run_dir: &str,
+    task_dir: &str,
+    archive: &[u8],
+    script: &str,
+    mut marker: Marker,
+    sync: bool,
+) -> Result<String> {
+    let dir = quote(run_dir);
+    let parent = quote(run_dir.rsplit_once('/').map_or(run_dir, |(p, _)| p));
+
+    println!("⬆️  Uploading to {run_dir}");
+    cluster
+        .session
+        .exec(
+            &format!("mkdir -p {parent} && mkdir {dir} && tar -xzf - -C {dir}"),
+            Some(archive),
+        )
+        .await?
+        .check("uploading the snapshot")?;
+    cluster
+        .session
+        .write_file(&format!("{run_dir}/{SCRIPT_FILE}"), script.as_bytes())
+        .await?;
+
+    if sync {
+        println!("🐍 Installing the Python environment on the login node (uv sync)");
+        let script = format!(
+            r#"set -e
+export PATH="$HOME/.local/bin:$PATH"
+export UV_CACHE_DIR={cache}
+export UV_PYTHON_INSTALL_DIR={root}/uv_python
+export UV_PROJECT_ENVIRONMENT={dir}/.venv
+export UV_LINK_MODE=hardlink
+cd {dir}/{task_dir}
+uv sync --frozen
+"#,
+            cache = quote(&cluster.hpc.uv_cache_dir()),
+            root = quote(cluster.root()),
+            task_dir = quote(task_dir),
+        );
+        let status = cluster.stream(&script, None).await?;
+        if status != 0 {
+            bail!("uv sync failed on the login node (exit status {status}), nothing was submitted");
+        }
+    }
+
+    let output = cluster
+        .sh(&format!("cd {dir} && sbatch --parsable {SCRIPT_FILE}"))
+        .await?
+        .check("sbatch")?;
+    // `--parsable` prints `<job id>` or `<job id>;<cluster>`.
+    let job_id = output
+        .stdout
+        .trim()
+        .split(';')
+        .next()
+        .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()))
+        .with_context(|| format!("unexpected sbatch output: {}", output.stdout.trim()))?
+        .to_owned();
+
+    marker.job_id = job_id.clone();
+    let text = toml::to_string(&marker).context("failed to write the run marker")?;
+    if let Err(err) = cluster
+        .session
+        .write_file(&format!("{run_dir}/{MARKER_FILE}"), text.as_bytes())
+        .await
+    {
+        eprintln!(
+            "⚠️  Job {job_id} is running, but the run marker could not be written: {err:#}\n   \
+             `solo ml status` will show the run without a job id."
+        );
+    }
+    Ok(job_id)
+}
+
+async fn follow_log(cluster: &Cluster, run_dir: &str, lines: u32) -> Result<u32> {
+    println!("📜 Following {LOG_FILE} (Ctrl+C stops following, the job keeps running)\n");
+    cluster
+        .stream(
+            &format!(
+                "tail -n {lines} -F {}",
+                quote(&format!("{run_dir}/{LOG_FILE}"))
+            ),
+            None,
+        )
+        .await
+}
+
+async fn status(cluster: &Cluster, args: &StatusArgs) -> Result<()> {
+    let listing = cluster.listing().await?;
+    let mut shown: Vec<&Run> = listing
+        .runs
+        .iter()
+        .filter(|run| args.task.as_deref().is_none_or(|task| task == run.task))
+        .collect();
+    if shown.is_empty() {
+        println!("No runs yet. Start one with `solo ml run <task>`.");
+        return Ok(());
+    }
+    let hidden = if args.all {
+        0
+    } else {
+        shown.len().saturating_sub(15)
+    };
+    shown.drain(..hidden);
+
+    // Ask sacct how finished jobs ended. Not every cluster keeps accounting, so failure is fine.
+    let finished: Vec<&str> = shown
+        .iter()
+        .filter(|run| !listing.is_active(run))
+        .filter_map(|run| run.job_id())
+        .collect();
+    let mut ended: BTreeMap<String, String> = BTreeMap::new();
+    if !finished.is_empty() {
+        let ids = finished.join(",");
+        if let Ok(output) = cluster
+            .sh(&format!(
+                "sacct -n -X -P -o JobID,State,Elapsed -j {}",
+                quote(&ids)
+            ))
+            .await
+        {
+            for line in output.stdout.lines() {
+                let mut parts = line.split('|');
+                if let (Some(id), Some(state), elapsed) = (parts.next(), parts.next(), parts.next())
+                {
+                    let state = state.split_whitespace().next().unwrap_or(state);
+                    let text = match elapsed {
+                        Some(e) if !e.is_empty() => format!("{state} after {e}"),
+                        _ => state.to_owned(),
+                    };
+                    ended.insert(id.to_owned(), text);
+                }
+            }
+        }
+    }
+
+    let now = runs::now();
+    let width = shown.iter().map(|r| r.name().len()).max().unwrap_or(0);
+    for run in &shown {
+        let job = run.job_id().unwrap_or("-");
+        let state = match (run.job_id(), &run.marker) {
+            (None, _) => "⚠️  not submitted".to_owned(),
+            (Some(id), _) if listing.active.contains_key(id) => {
+                let state = &listing.active[id];
+                let icon = if state == "RUNNING" { "🏃" } else { "⏳" };
+                format!("{icon} {state}")
+            }
+            (Some(id), marker) => {
+                match (ended.get(id), marker.as_ref().and_then(|m| m.exit_code)) {
+                    (Some(state), _) if state.starts_with("COMPLETED") => format!("✅ {state}"),
+                    (Some(state), _) => format!("❌ {state}"),
+                    (None, Some(0)) => "✅ finished".to_owned(),
+                    (None, Some(code)) => format!("❌ failed (exit {code})"),
+                    (None, None) => "❔ ended".to_owned(),
+                }
+            }
+        };
+        let when = run
+            .started()
+            .map_or_else(String::new, |t| runs::age(now, t));
+        println!("  {:width$}  {job:>8}  {when:>8}  {state}", run.name());
+    }
+    if hidden > 0 {
+        println!("  … {hidden} older run(s), show them with --all");
+    }
+    Ok(())
+}
+
+async fn logs(cluster: &Cluster, args: &LogsArgs) -> Result<()> {
+    let listing = cluster.listing().await?;
+    let run = listing.resolve(args.target.run.as_deref())?;
+    let dir = run.dir(cluster.root());
+    eprintln!("📜 {} (job {})", run.name(), run.job_id().unwrap_or("-"));
+    if args.follow {
+        follow_log(cluster, &dir, args.lines).await?;
+        return Ok(());
+    }
+    let log = quote(&format!("{dir}/{LOG_FILE}"));
+    let script = format!(
+        "if [ -f {log} ]; then tail -n {} {log}; else echo 'No {LOG_FILE} yet, the job has probably not started.' >&2; fi",
+        args.lines
+    );
+    cluster.stream(&script, None).await?;
+    Ok(())
+}
+
+async fn cancel(cluster: &Cluster, args: &TargetArgs) -> Result<()> {
+    let listing = cluster.listing().await?;
+    let run = listing.resolve(args.run.as_deref())?;
+    let Some(job_id) = run.job_id() else {
+        bail!(
+            "{} was never submitted, there is no job to cancel",
+            run.name()
+        );
+    };
+    if !listing.is_active(run) {
+        bail!("job {job_id} of {} is not active anymore", run.name());
+    }
+    cluster
+        .sh(&format!("scancel {}", quote(job_id)))
+        .await?
+        .check("scancel")?;
+    println!("🛑 Cancelled job {job_id} ({})", run.name());
+    Ok(())
+}
+
+async fn pull(cluster: &Cluster, args: &PullArgs) -> Result<()> {
+    let config = Config::load()?;
+    let listing = cluster.listing().await?;
+    let run = listing.resolve(args.target.run.as_deref())?;
+
+    let dest = match &args.to {
+        Some(dir) => dir.clone(),
+        None => ml_repo(&config)?
+            .join("pulled")
+            .join(&run.task)
+            .join(&run.run_id),
+    };
+    let paths = if args.paths.is_empty() {
+        ".".to_owned()
+    } else {
+        let mut quoted = Vec::new();
+        for path in &args.paths {
+            let clean = path.trim_start_matches("./");
+            if clean.starts_with('/') || clean.split('/').any(|p| p == "..") {
+                bail!("`{path}` must be a path inside the run folder");
+            }
+            quoted.push(quote(clean));
+        }
+        quoted.join(" ")
+    };
+
+    println!("⬇️  Downloading {} to {}", run.name(), dest.display());
+    let mut archive = tempfile::tempfile().context("could not create a temporary file")?;
+    let mut stderr = Vec::new();
+    let status = cluster
+        .session
+        .exec_streaming(
+            &format!(
+                "cd {} && tar -czf - --exclude=./.venv --exclude=.venv {paths}",
+                quote(&run.dir(cluster.root()))
+            ),
+            None,
+            &mut archive,
+            &mut stderr,
+        )
+        .await?;
+    if status != 0 {
+        bail!(
+            "packing the run on the cluster failed: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        );
+    }
+    let size = archive.metadata().map(|m| m.len()).unwrap_or(0);
+    use std::io::Seek;
+    archive.rewind()?;
+    fs::create_dir_all(&dest).with_context(|| format!("could not create {}", dest.display()))?;
+    tar::Archive::new(flate2::read::GzDecoder::new(archive))
+        .unpack(&dest)
+        .with_context(|| format!("could not unpack into {}", dest.display()))?;
+    println!("✅ {} downloaded to {}", human_size(size), dest.display());
+    Ok(())
+}
+
+async fn clean(cluster: &Cluster, args: &CleanArgs) -> Result<()> {
+    let listing = cluster.listing().await?;
+    let rules = CleanRules {
+        now: runs::now(),
+        older_than: runs::parse_duration(&args.older_than)?,
+        keep: args.keep,
+        task: args.task.as_deref(),
+    };
+    let selected = runs::select_for_clean(&listing, &rules);
+    let active = listing
+        .runs
+        .iter()
+        .filter(|run| listing.is_active(run))
+        .count();
+
+    if selected.is_empty() {
+        println!(
+            "Nothing to clean ({} run(s) on the cluster, {active} active; keeping runs newer than {} and the newest {} per task).",
+            listing.runs.len(),
+            args.older_than,
+            args.keep
+        );
+        return Ok(());
+    }
+
+    let what = if args.venv_only {
+        "the .venv of"
+    } else {
+        "everything in"
+    };
+    println!("Will delete {what} {} run(s):", selected.len());
+    let now = rules.now;
+    for run in &selected {
+        let when = run
+            .started()
+            .map_or_else(String::new, |t| runs::age(now, t));
+        let note = if run.job_id().is_none() {
+            "  (never submitted)"
+        } else {
+            ""
+        };
+        println!("  {}  {when}{note}", run.name());
+    }
+    if active > 0 {
+        println!("({active} run(s) with active jobs are left alone.)");
+    }
+    if args.dry_run {
+        return Ok(());
+    }
+    if !args.yes {
+        if !ui::is_interactive() {
+            bail!("pass --yes to delete without a prompt");
+        }
+        let confirmed = dialoguer::Confirm::new()
+            .with_prompt("Delete them?")
+            .default(false)
+            .interact()
+            .unwrap_or(false);
+        if !confirmed {
+            println!("Nothing deleted.");
+            return Ok(());
+        }
+    }
+
+    let script = runs::clean_script(cluster.root(), &selected, args.venv_only);
+    let output = cluster.sh(&script).await?.check("deleting runs")?;
+    print!("{}", output.stdout);
+    io::stdout().flush()?;
+    Ok(())
+}
+
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_are_readable() {
+        assert_eq!(human_size(512), "512 B");
+        assert_eq!(human_size(2048), "2.0 KB");
+        assert_eq!(human_size(5 * 1024 * 1024), "5.0 MB");
+    }
+}
