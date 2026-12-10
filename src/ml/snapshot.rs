@@ -23,27 +23,25 @@ pub struct Snapshot {
     pub git_sha: String,
 }
 
+/// Folder that `solo ml pull` downloads into by default. Never uploaded.
+pub const PULLED_DIR: &str = "pulled";
+
 /// Lists the files git knows about in `repo` (minus `exclude`) and packs them.
 pub fn create(repo: &Path, exclude: &[String]) -> Result<Snapshot> {
-    let listing = repos::git_output(
-        repo,
-        &[
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ],
-    )?;
     let filter = ExcludeFilter::new(exclude)?;
-    let mut files: Vec<String> = listing
-        .split('\0')
-        .filter(|path| !path.is_empty())
-        .filter(|path| !filter.is_excluded(path))
+    let mut files = Vec::new();
+    for path in git_files(repo)? {
+        if path.split('/').next() == Some(PULLED_DIR) || filter.is_excluded(&path) {
+            continue;
+        }
         // Tracked files that were deleted locally are still listed by git.
-        .filter(|path| repo.join(path).is_file())
-        .map(str::to_owned)
-        .collect();
+        match fs::symlink_metadata(repo.join(&path)) {
+            Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => files.push(path),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).with_context(|| format!("could not read {path}")),
+        }
+    }
     files.sort();
     files.dedup();
     if files.is_empty() {
@@ -58,6 +56,41 @@ pub fn create(repo: &Path, exclude: &[String]) -> Result<Snapshot> {
     })
 }
 
+/// Tracked files plus new files that are not ignored, exactly as git names them.
+fn git_files(repo: &Path) -> Result<Vec<String>> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .output()
+        .context("failed to run git, is it installed?")?;
+    if !output.status.success() {
+        bail!(
+            "git ls-files failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            String::from_utf8(name.to_vec()).map_err(|_| {
+                anyhow::anyhow!(
+                    "cannot upload `{}`: file names must be valid UTF-8",
+                    String::from_utf8_lossy(name)
+                )
+            })
+        })
+        .collect()
+}
+
 fn git_sha(repo: &Path) -> Result<String> {
     let sha = repos::git_output(repo, &["rev-parse", "--short=8", "HEAD"])
         .unwrap_or_else(|_| "nocommit".to_owned());
@@ -70,19 +103,32 @@ fn pack(repo: &Path, files: &[String]) -> Result<Vec<u8>> {
     builder.mode(tar::HeaderMode::Deterministic);
     for file in files {
         let path = repo.join(file);
-        let mut handle =
-            fs::File::open(&path).with_context(|| format!("could not read {}", path.display()))?;
-        let metadata = handle.metadata()?;
+        let metadata = fs::symlink_metadata(&path)
+            .with_context(|| format!("could not read {}", path.display()))?;
         let mut header = tar::Header::new_gnu();
-        header.set_size(metadata.len());
+        header.set_mtime(0);
+        if metadata.file_type().is_symlink() {
+            // Keep links as links (like git does), never upload what they point to.
+            let target = fs::read_link(&path)
+                .with_context(|| format!("could not read link {}", path.display()))?;
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(0o777);
+            builder
+                .append_link(&mut header, file, &target)
+                .with_context(|| format!("could not pack link {file}"))?;
+            continue;
+        }
+        // Read the whole file first so the size in the header always matches the data.
+        let data = fs::read(&path).with_context(|| format!("could not read {}", path.display()))?;
+        header.set_size(data.len() as u64);
         header.set_mode(if is_executable(&metadata) {
             0o755
         } else {
             0o644
         });
-        header.set_mtime(0);
         builder
-            .append_data(&mut header, file, &mut handle)
+            .append_data(&mut header, file, data.as_slice())
             .with_context(|| format!("could not pack {file}"))?;
     }
     let mut encoder = builder.into_inner()?;
@@ -198,21 +244,39 @@ mod tests {
             ],
         );
         fs::write(root.join("tasks/a/new.py"), "print(2)\n").unwrap();
+        fs::create_dir_all(root.join("pulled/a")).unwrap();
+        fs::write(root.join("pulled/a/train.log"), "old run").unwrap();
+        fs::write(root.join(" spaced.txt"), "x").unwrap();
+        fs::write(root.join("outside.txt"), "secret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/hostname", root.join("tasks/a/link")).unwrap();
 
         let snapshot = create(root, &patterns(&["*.pt"])).unwrap();
-        assert_eq!(
-            snapshot.files,
-            vec![".gitignore", "tasks/a/new.py", "tasks/a/train.py"]
-        );
+        let mut expected = vec![
+            " spaced.txt",
+            ".gitignore",
+            "outside.txt",
+            "tasks/a/new.py",
+            "tasks/a/train.py",
+        ];
+        if cfg!(unix) {
+            expected.insert(3, "tasks/a/link");
+        }
+        assert_eq!(snapshot.files, expected);
         assert!(snapshot.git_sha.ends_with("-dirty"));
 
         let mut archive =
             tar::Archive::new(flate2::read::GzDecoder::new(snapshot.archive.as_slice()));
-        let names: Vec<String> = archive
-            .entries()
-            .unwrap()
-            .map(|e| e.unwrap().path().unwrap().display().to_string())
-            .collect();
+        let mut names = Vec::new();
+        for entry in archive.entries().unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.path().unwrap().display().to_string();
+            if name == "tasks/a/link" {
+                assert_eq!(entry.header().entry_type(), tar::EntryType::Symlink);
+                assert_eq!(entry.size(), 0, "the link target is not packed");
+            }
+            names.push(name);
+        }
         assert_eq!(names, snapshot.files);
     }
 }

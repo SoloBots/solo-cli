@@ -95,26 +95,55 @@ impl client::Handler for HostKeyCheck {
 }
 
 /// Checks `key` against `~/.ssh/known_hosts` and records it if the host is new.
+/// Anything that keeps the file from being read rejects the key, so a broken file can
+/// never turn a pinned host into a "new" one.
 fn check_known_host(host: &str, port: u16, key: &PublicKey) -> bool {
-    match known_hosts::check_known_hosts(host, port, key) {
-        Ok(true) => true,
-        Ok(false) | Err(russh::keys::Error::IO(_)) => {
-            let fingerprint = key.fingerprint(Default::default());
-            match russh::keys::known_hosts::learn_known_hosts(host, port, key) {
-                Ok(()) => println!("🔑 Added {host} ({fingerprint}) to ~/.ssh/known_hosts"),
-                Err(err) => eprintln!("⚠️  Could not remember the host key of {host}: {err}"),
-            }
-            true
+    let Some(path) = dirs::home_dir().map(|home| home.join(".ssh").join("known_hosts")) else {
+        eprintln!("❌ Could not find your home folder to check the host key of {host}");
+        return false;
+    };
+    if path.exists() {
+        // russh treats an unopenable file like an empty one, so check readability first.
+        if let Err(err) = std::fs::read(&path) {
+            eprintln!("❌ Could not read {}: {err}", path.display());
+            return false;
         }
+    }
+    match known_hosts::check_known_hosts_path(host, port, key, &path) {
+        Ok(true) => true,
+        Ok(false) => learn_host(host, port, key, &path),
+        Err(russh::keys::Error::IO(_)) if !path.exists() => learn_host(host, port, key, &path),
         Err(russh::keys::Error::KeyChanged { line }) => {
             eprintln!(
-                "❌ The host key of {host} does not match line {line} of ~/.ssh/known_hosts.\n   \
-                 If the server was really reinstalled, remove that line and try again."
+                "❌ The host key of {host} does not match line {line} of {}.\n   \
+                 If the server was really reinstalled, remove that line and try again.",
+                path.display()
             );
             false
         }
         Err(err) => {
-            eprintln!("❌ Could not check the host key of {host}: {err}");
+            eprintln!(
+                "❌ Could not check the host key of {host} in {}: {err}",
+                path.display()
+            );
+            false
+        }
+    }
+}
+
+/// Records the key of a new host. The key is only trusted once it is written down.
+fn learn_host(host: &str, port: u16, key: &PublicKey, path: &std::path::Path) -> bool {
+    let fingerprint = key.fingerprint(Default::default());
+    match known_hosts::learn_known_hosts_path(host, port, key, path) {
+        Ok(()) => {
+            println!("🔑 Added {host} ({fingerprint}) to {}", path.display());
+            true
+        }
+        Err(err) => {
+            eprintln!(
+                "❌ Could not record the host key of {host} ({fingerprint}) in {}: {err}",
+                path.display()
+            );
             false
         }
     }

@@ -93,7 +93,7 @@ pub fn listing_script(root: &str) -> String {
     let runs = quote(&runs_root(root));
     format!(
         r#"echo "@@squeue"
-squeue -h -u "$USER" -o '%i|%T' || echo "@@squeue-failed"
+squeue -h -u "$USER" -o '%F|%T|%Z' || echo "@@squeue-failed"
 if cd {runs} 2>/dev/null; then
   for d in */*/; do
     d=${{d%/}}
@@ -114,8 +114,12 @@ fi
 #[derive(Debug, Default)]
 pub struct Listing {
     pub runs: Vec<Run>,
-    /// Active jobs of the user (pending, running, ...), by job id.
+    /// Active jobs of the user (pending, running, ...), by job id. Array jobs are listed
+    /// under their parent id.
     pub active: BTreeMap<String, String>,
+    /// Working directories of the active jobs, so a run whose marker is missing still
+    /// counts as active while its job runs.
+    pub active_dirs: Vec<String>,
 }
 
 pub fn parse_listing(output: &str) -> Result<Listing> {
@@ -162,8 +166,16 @@ pub fn parse_listing(output: &str) -> Result<Listing> {
         }
         match section {
             Some("squeue") => {
-                if let Some((id, state)) = line.trim().split_once('|') {
-                    listing.active.insert(id.to_owned(), state.to_owned());
+                let mut parts = line.trim().splitn(3, '|');
+                if let (Some(id), Some(state)) = (parts.next(), parts.next()) {
+                    // An array job has one row per task; RUNNING wins over PENDING.
+                    let entry = listing.active.entry(id.to_owned()).or_default();
+                    if entry.is_empty() || state == "RUNNING" {
+                        *entry = state.to_owned();
+                    }
+                    if let Some(dir) = parts.next().filter(|d| !d.is_empty()) {
+                        listing.active_dirs.push(dir.to_owned());
+                    }
                 }
             }
             Some("run") => {
@@ -190,7 +202,14 @@ pub fn parse_listing(output: &str) -> Result<Listing> {
 
 impl Listing {
     pub fn is_active(&self, run: &Run) -> bool {
-        run.job_id().is_some_and(|id| self.active.contains_key(id))
+        if run.job_id().is_some_and(|id| self.active.contains_key(id)) {
+            return true;
+        }
+        let suffix = format!("/runs/{}/{}", run.task, run.run_id);
+        let inside = format!("{suffix}/");
+        self.active_dirs
+            .iter()
+            .any(|dir| dir.ends_with(&suffix) || dir.contains(&inside))
     }
 
     /// Finds the run a user means:
@@ -271,36 +290,51 @@ pub fn select_for_clean<'r>(listing: &'r Listing, rules: &CleanRules) -> Vec<&'r
     selected
 }
 
-/// Shell script that deletes `runs` (or only their `.venv`), skipping any run whose job
-/// became active in the meantime.
+/// Shell script that deletes `runs` (or only their `.venv`). It asks Slurm again right
+/// before deleting and skips any run whose job is active (by job id or by working
+/// directory), or that got submitted since it was selected. If Slurm cannot be asked,
+/// nothing is deleted. The script fails if any deletion fails.
 pub fn clean_script(root: &str, runs: &[&Run], venv_only: bool) -> String {
-    let mut script = String::from("set -u\n");
+    let mut script = String::from(
+        r#"set -u
+active=$(squeue -h -u "$USER" -o '%F|%Z') || { echo "squeue failed, nothing was deleted" >&2; exit 1; }
+job_active() { printf '%s\n' "$active" | awk -F'|' -v j="$1" '$1 == j { f = 1 } END { exit !f }'; }
+dir_in_use() { printf '%s\n' "$active" | awk -F'|' -v d="$1" '$2 == d || index($2, d "/") == 1 { f = 1 } END { exit !f }'; }
+failed=0
+"#,
+    );
     for run in runs {
-        let target = if venv_only {
-            quote(&format!("{}/.venv", run.dir(root)))
+        let dir = run.dir(root);
+        let (target, shown) = if venv_only {
+            (format!("{dir}/.venv"), format!("{}/.venv", run.name()))
         } else {
-            quote(&run.dir(root))
+            (dir.clone(), run.name())
         };
-        let guard = match run.job_id() {
+        let job_check = match run.job_id() {
             Some(id) => format!(
-                "if squeue -h -j {id} 2>/dev/null | grep -q .; then echo \"skipped {name} (job {id} is active)\"; else ",
+                "job_active {id}; then echo \"skipped {name} (job {id} is active)\"\nelif ",
                 id = quote(id),
                 name = run.name()
             ),
-            None => "if false; then :; else ".to_owned(),
+            // Selected without a marker: skip it if it got submitted in the meantime.
+            None => format!(
+                "[ -f {marker} ]; then echo \"skipped {name} (submitted in the meantime)\"\nelif ",
+                marker = quote(&format!("{dir}/{MARKER_FILE}")),
+                name = run.name()
+            ),
         };
         script.push_str(&format!(
-            "{guard}rm -rf -- {target} && echo \"removed {}\"; fi\n",
-            if venv_only {
-                format!("{}/.venv", run.name())
-            } else {
-                run.name()
-            }
+            "if {job_check}dir_in_use {dir}; then echo \"skipped {name} (a job runs in it)\"\n\
+             elif rm -rf -- {target}; then echo \"removed {shown}\"\n\
+             else echo \"could not remove {shown}\" >&2; failed=1\nfi\n",
+            dir = quote(&dir),
+            name = run.name(),
+            target = quote(&target),
         ));
     }
-    // Drop task folders that are empty now.
+    // Drop task folders that are empty now; non-empty ones stay.
     script.push_str(&format!(
-        "rmdir {}/*/ 2>/dev/null\ntrue\n",
+        "rmdir {}/*/ 2>/dev/null\nexit $failed\n",
         quote(&runs_root(root))
     ));
     script
@@ -346,20 +380,19 @@ pub fn parse_stamp(run_id: &str) -> Option<i64> {
 /// Parses durations like `30m`, `12h`, `7d` or `2w` into seconds.
 pub fn parse_duration(text: &str) -> Result<i64> {
     let text = text.trim();
-    let split = text.len().saturating_sub(1);
-    let (number, unit) = text.split_at(split);
-    let unit_secs = match unit {
-        "s" => 1,
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86_400,
-        "w" => 7 * 86_400,
-        _ => bail!("`{text}` is not a duration, use e.g. 12h, 7d or 2w"),
+    let invalid = || format!("`{text}` is not a duration, use e.g. 12h, 7d or 2w");
+    let unit = text.chars().last().with_context(invalid)?;
+    let number = &text[..text.len() - unit.len_utf8()];
+    let unit_secs: i64 = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86_400,
+        'w' => 7 * 86_400,
+        _ => bail!(invalid()),
     };
-    let number: i64 = number
-        .parse()
-        .with_context(|| format!("`{text}` is not a duration, use e.g. 12h, 7d or 2w"))?;
-    Ok(number * unit_secs)
+    let number: u32 = number.parse().with_context(invalid)?;
+    Ok(i64::from(number) * unit_secs)
 }
 
 /// "3d ago", "5h ago", ...
@@ -399,9 +432,12 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     const LISTING: &str = r#"@@squeue
-1003|RUNNING
+1003|RUNNING|/lustre/me/runs/yolo/20261209-100000-cccc3333/tasks/yolo
+2000|PENDING|/lustre/me/runs/rl/20261203-100000-eeee5555/tasks/rl
+2000|RUNNING|/lustre/me/runs/rl/20261203-100000-eeee5555/tasks/rl
 @@run yolo/20261201-100000-aaaa1111
 task = "yolo"
 run_id = "20261201-100000-aaaa1111"
@@ -446,6 +482,9 @@ command = "python train.py"
         assert_eq!(parse_duration("0d").unwrap(), 0);
         assert!(parse_duration("7").is_err());
         assert!(parse_duration("xd").is_err());
+        assert!(parse_duration("1µ").is_err());
+        assert!(parse_duration("-1d").is_err());
+        assert!(parse_duration("9223372036854775807d").is_err());
     }
 
     #[test]
@@ -539,11 +578,106 @@ command = "python train.py"
     }
 
     #[test]
+    fn markerless_runs_are_active_while_a_job_works_in_them() {
+        let listing = parse_listing(LISTING).unwrap();
+        let orphan = Run {
+            task: "rl".into(),
+            run_id: "20261203-100000-eeee5555".into(),
+            marker: None,
+        };
+        assert!(listing.is_active(&orphan));
+        assert_eq!(listing.active["2000"], "RUNNING", "array rows merge");
+        let other = Run {
+            run_id: "20261203-100000-eeee5555-dirty".into(),
+            ..orphan
+        };
+        assert!(!listing.is_active(&other));
+    }
+
+    /// Runs the clean script against a fake `squeue` and real folders.
+    #[cfg(unix)]
+    #[test]
+    fn clean_script_deletes_only_inactive_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let root = root.to_str().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let busy = run_dir(root, "rl", "b");
+        let squeue = bin.join("squeue");
+        std::fs::write(
+            &squeue,
+            format!(
+                "#!/bin/sh\n[ -f {0}/fail ] && exit 1\necho '7|{busy}/tasks/rl'\necho '8|/x'\n",
+                tmp.path().display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&squeue, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mk = |task: &str, id: &str, job: &str| {
+            let dir = run_dir(root, task, id);
+            std::fs::create_dir_all(&dir).unwrap();
+            Run {
+                task: task.into(),
+                run_id: id.into(),
+                marker: (!job.is_empty()).then(|| Marker {
+                    job_id: job.into(),
+                    ..Marker::default()
+                }),
+            }
+        };
+        let done = mk("rl", "a", "5");
+        let busy_run = mk("rl", "b", "");
+        let queued = mk("yolo", "c", "8");
+        let queued = Run {
+            marker: Some(Marker {
+                job_id: "8".into(),
+                ..Marker::default()
+            }),
+            ..queued
+        };
+        let runs = vec![&done, &busy_run, &queued];
+        let script = clean_script(root, &runs, false);
+        let run = |script: &str| {
+            std::process::Command::new("bash")
+                .arg("-c")
+                .arg(script)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("USER", "me")
+                .output()
+                .unwrap()
+        };
+
+        std::fs::write(tmp.path().join("fail"), "").unwrap();
+        let out = run(&script);
+        assert!(!out.status.success());
+        assert!(
+            Path::new(&done.dir(root)).exists(),
+            "nothing deleted without squeue"
+        );
+        std::fs::remove_file(tmp.path().join("fail")).unwrap();
+
+        let out = run(&script);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!Path::new(&done.dir(root)).exists());
+        assert!(Path::new(&busy_run.dir(root)).exists(), "job works in it");
+        assert!(Path::new(&queued.dir(root)).exists(), "job 8 is active");
+    }
+
+    #[test]
     fn clean_script_guards_each_job() {
         let listing = parse_listing(LISTING).unwrap();
         let runs: Vec<&Run> = listing.runs.iter().take(3).collect();
         let script = clean_script("/lustre/me", &runs, false);
-        assert!(script.contains("squeue -h -j '1001'"));
+        assert!(script.contains("if job_active '1001'; then"));
+        assert!(script.contains("squeue failed, nothing was deleted"));
+        assert!(script.contains("exit $failed"));
         assert!(script.contains("rm -rf -- '/lustre/me/runs/yolo/20261201-100000-aaaa1111'"));
         assert!(script.contains("rm -rf -- '/lustre/me/runs/yolo/20261205-100000-bbbb2222'"));
         let venvs = clean_script("/lustre/me", &runs, true);

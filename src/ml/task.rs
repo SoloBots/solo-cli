@@ -134,19 +134,33 @@ pub fn discover(repo: &Path) -> Result<Vec<Result<Task>>> {
             repo.display()
         )
     })?;
-    let mut names: Vec<String> = entries
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.path().join(TASK_FILE).is_file())
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .collect();
-    names.sort();
-    Ok(names.iter().map(|name| load(repo, name)).collect())
+    let mut found: Vec<(String, Result<()>)> = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("could not list {}", tasks_dir.display()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        match entry.path().join(TASK_FILE).try_exists() {
+            Ok(true) => found.push((name, Ok(()))),
+            Ok(false) => {}
+            Err(err) => found.push((
+                name.clone(),
+                Err(err).with_context(|| format!("could not look into {TASKS_DIR}/{name}")),
+            )),
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(found
+        .into_iter()
+        .map(|(name, ok)| ok.and_then(|()| load(repo, &name)))
+        .collect())
 }
 
 /// Loads one task by name.
 pub fn load(repo: &Path, name: &str) -> Result<Task> {
     if !is_safe_name(name) {
         bail!("`{name}` is not a valid task name (use letters, digits, `-`, `_` and `.`)");
+    }
+    if name.chars().all(|c| c.is_ascii_digit()) {
+        bail!("task name `{name}` would be mistaken for a Slurm job id, add a letter");
     }
     let dir = repo.join(TASKS_DIR).join(name);
     let file = dir.join(TASK_FILE);

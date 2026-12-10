@@ -261,7 +261,8 @@ fn setup(args: SetupArgs) -> Result<()> {
     let root = root.trim_end_matches('/').to_owned();
     let default_cache = old
         .as_ref()
-        .and_then(|h| h.uv_cache_dir.clone())
+        // Keep whatever cache is in use now, including the implicit `<root>/uv_cache`.
+        .map(HpcConfig::uv_cache_dir)
         .unwrap_or_else(|| match root.rsplit_once('/') {
             Some((parent, _)) if !parent.is_empty() => format!("{parent}/uv_cache"),
             _ => format!("{root}/uv_cache"),
@@ -413,6 +414,9 @@ fn key_auth(path: PathBuf) -> Result<Auth> {
             }
             let passphrase = ui::password(&format!("Passphrase for {}", path.display()))
                 .context("no passphrase given")?;
+            // Check it now, so a wrong passphrase skips this key instead of ending the login.
+            russh::keys::load_secret_key(&path, Some(&passphrase))
+                .with_context(|| format!("wrong passphrase for {}", path.display()))?;
             Ok(Auth::Key {
                 path,
                 passphrase: Some(passphrase),
@@ -467,19 +471,26 @@ async fn check(cluster: &Cluster) -> Result<()> {
     let cache = quote(&cluster.hpc.uv_cache_dir());
     let script = format!(
         r#"export PATH="$HOME/.local/bin:$PATH"
+failed=0
 echo "host     $(hostname)"
-printf 'sbatch   '; command -v sbatch || echo "missing"
-printf 'squeue   '; command -v squeue || echo "missing"
-printf 'uv       '; (command -v uv && uv --version) | tr '\n' ' '; command -v uv >/dev/null || printf 'missing (install: curl -LsSf https://astral.sh/uv/install.sh | sh)'; echo
-mkdir -p {root}/runs {cache} && touch {root}/.solo-write-test && rm {root}/.solo-write-test && echo "root     {root_shown} is writable" || echo "root     {root_shown} is NOT writable"
+printf 'sbatch   '; command -v sbatch || {{ echo "missing"; failed=1; }}
+printf 'squeue   '; command -v squeue || {{ echo "missing"; failed=1; }}
+printf 'uv       '
+if command -v uv >/dev/null; then echo "$(command -v uv) $(uv --version)"
+else echo 'missing (install: curl -LsSf https://astral.sh/uv/install.sh | sh)'; failed=1; fi
+if mkdir -p {root}/runs {cache} && touch {root}/.solo-write-test && rm {root}/.solo-write-test
+then echo "root     {root_shown} is writable"
+else echo "root     {root_shown} is NOT writable"; failed=1; fi
 [ -f "$HOME/.config/solo-ml/env" ] && echo "secrets  ~/.config/solo-ml/env found" || echo "secrets  no ~/.config/solo-ml/env (only needed if MLflow wants a login)"
-squeue -h -u "$USER" | wc -l | sed 's/^/jobs     /'
+if jobs=$(squeue -h -u "$USER" 2>&1); then echo "jobs     $(printf '%s' "$jobs" | grep -c .)"
+else echo "jobs     squeue failed: $jobs"; failed=1; fi
+exit $failed
 "#,
         root_shown = cluster.root()
     );
     let status = cluster.stream(&script, None).await?;
     if status != 0 {
-        bail!("the check script failed (exit status {status})");
+        bail!("some checks failed, see above");
     }
     match cluster.hpc.env.get("MLFLOW_TRACKING_URI") {
         Some(uri) => println!("mlflow   {uri}"),
@@ -605,10 +616,12 @@ fn submit(args: &RunArgs) -> Result<()> {
                     "\n✅ Submitted {}/{run_id} as Slurm job {job_id}",
                     task.name
                 );
-                println!("   Log:    solo ml logs {} -f", task.name);
+                println!("   Log:    solo ml logs {}/{run_id} -f", task.name);
                 println!("   Status: solo ml status {}", task.name);
                 if follow {
-                    follow_log(&cluster, &run_dir, 50).await.map(|_| ())
+                    follow_log(&cluster, &run_dir, 50).await.with_context(|| {
+                        format!("job {job_id} was submitted, but following its log failed")
+                    })
                 } else {
                     Ok(())
                 }
@@ -697,9 +710,9 @@ uv sync --frozen
     Ok(job_id)
 }
 
-async fn follow_log(cluster: &Cluster, run_dir: &str, lines: u32) -> Result<u32> {
+async fn follow_log(cluster: &Cluster, run_dir: &str, lines: u32) -> Result<()> {
     println!("📜 Following {LOG_FILE} (Ctrl+C stops following, the job keeps running)\n");
-    cluster
+    let status = cluster
         .stream(
             &format!(
                 "tail -n {lines} -F {}",
@@ -707,7 +720,11 @@ async fn follow_log(cluster: &Cluster, run_dir: &str, lines: u32) -> Result<u32>
             ),
             None,
         )
-        .await
+        .await?;
+    if status != 0 {
+        bail!("could not read {run_dir}/{LOG_FILE} (tail exit status {status})");
+    }
+    Ok(())
 }
 
 async fn status(cluster: &Cluster, args: &StatusArgs) -> Result<()> {
@@ -764,6 +781,7 @@ async fn status(cluster: &Cluster, args: &StatusArgs) -> Result<()> {
     for run in &shown {
         let job = run.job_id().unwrap_or("-");
         let state = match (run.job_id(), &run.marker) {
+            (None, _) if listing.is_active(run) => "🏃 active (job id unknown)".to_owned(),
             (None, _) => "⚠️  not submitted".to_owned(),
             (Some(id), _) if listing.active.contains_key(id) => {
                 let state = &listing.active[id];
@@ -805,7 +823,10 @@ async fn logs(cluster: &Cluster, args: &LogsArgs) -> Result<()> {
         "if [ -f {log} ]; then tail -n {} {log}; else echo 'No {LOG_FILE} yet, the job has probably not started.' >&2; fi",
         args.lines
     );
-    cluster.stream(&script, None).await?;
+    let status = cluster.stream(&script, None).await?;
+    if status != 0 {
+        bail!("could not read {dir}/{LOG_FILE} (tail exit status {status})");
+    }
     Ok(())
 }
 
@@ -862,7 +883,7 @@ async fn pull(cluster: &Cluster, args: &PullArgs) -> Result<()> {
         .session
         .exec_streaming(
             &format!(
-                "cd {} && tar -czf - --exclude=./.venv --exclude=.venv {paths}",
+                "cd {} && tar -czf - --exclude=./.venv --exclude=.venv -- {paths}",
                 quote(&run.dir(cluster.root()))
             ),
             None,
@@ -952,9 +973,10 @@ async fn clean(cluster: &Cluster, args: &CleanArgs) -> Result<()> {
     }
 
     let script = runs::clean_script(cluster.root(), &selected, args.venv_only);
-    let output = cluster.sh(&script).await?.check("deleting runs")?;
+    let output = cluster.sh(&script).await?;
     print!("{}", output.stdout);
     io::stdout().flush()?;
+    output.check("deleting runs")?;
     Ok(())
 }
 
