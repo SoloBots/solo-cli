@@ -63,7 +63,7 @@ cargo install --path .
 ```sh
 solo init                          # check dependencies, clone and register the team repositories
 solo config                        # show where everything lives
-solo robot init -H 192.168.10.41   # copy the robot files from solo-core to a robot
+solo robot init -H <robot-ip>      # copy the robot files from solo-core to a robot
 solo                               # interactive session
 ```
 
