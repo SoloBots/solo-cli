@@ -682,7 +682,12 @@ uv sync --frozen
     }
 
     let output = cluster
-        .sh(&format!("cd {dir} && sbatch --parsable {SCRIPT_FILE}"))
+        // `--chdir` on the command line wins over the script, so the job always runs inside
+        // the run folder and `clean` can tie it to that folder even without a marker.
+        .sh(&format!(
+            "cd {dir} && sbatch --parsable --chdir={workdir} {SCRIPT_FILE}",
+            workdir = quote(&format!("{run_dir}/{task_dir}"))
+        ))
         .await?
         .check("sbatch")?;
     // `--parsable` prints `<job id>` or `<job id>;<cluster>`.
