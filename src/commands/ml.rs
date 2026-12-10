@@ -489,14 +489,14 @@ exit $failed
         root_shown = cluster.root()
     );
     let status = cluster.stream(&script, None).await?;
-    if status != 0 {
-        bail!("some checks failed, see above");
-    }
     match cluster.hpc.env.get("MLFLOW_TRACKING_URI") {
         Some(uri) => println!("mlflow   {uri}"),
         None => println!(
             "mlflow   no MLFLOW_TRACKING_URI in [hpc.env], runs log to mlruns/ in the run folder"
         ),
+    }
+    if status != 0 {
+        bail!("some checks failed, see above");
     }
     Ok(())
 }
