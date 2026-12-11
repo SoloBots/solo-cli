@@ -64,6 +64,7 @@ cargo install --path .
 solo init                          # check dependencies, clone and register the team repositories
 solo config                        # show where everything lives
 solo robot init -H <robot-ip>      # copy the robot files from solo-core to a robot
+solo ml run <task>                 # train a solo-ml task on the HPC cluster
 solo                               # interactive session
 ```
 
@@ -76,6 +77,7 @@ The full guide lives on the docs site:
 
 * [Setting up a machine](https://solobots.github.io/solo-docs/solo-cli/init/) with `solo init`
 * [Setting up a robot](https://solobots.github.io/solo-docs/solo-cli/robot/) with `solo robot`
+* [Training on the HPC cluster](https://solobots.github.io/solo-docs/solo-cli/ml/) with `solo ml`
 * [Command reference](https://solobots.github.io/solo-docs/solo-cli/commands/)
 * [Configuration](https://solobots.github.io/solo-docs/solo-cli/configuration/)
 * [Development](https://solobots.github.io/solo-docs/solo-cli/development/): building, testing and releasing

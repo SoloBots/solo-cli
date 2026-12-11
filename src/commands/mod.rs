@@ -4,6 +4,7 @@ pub mod config;
 pub mod core;
 pub mod gc;
 pub mod init;
+pub mod ml;
 pub mod robot;
 
 use anyhow::Result;
@@ -39,6 +40,11 @@ pub enum Command {
         #[command(subcommand)]
         command: robot::RobotCommand,
     },
+    /// Train the solo-ml tasks on the HPC cluster with Slurm
+    Ml {
+        #[command(subcommand)]
+        command: ml::MlCommand,
+    },
     /// Listen for GameController packets and print the game state
     #[command(name = "gc", visible_alias = "gamecontroller")]
     Gc(gc::GcArgs),
@@ -65,6 +71,7 @@ pub fn run(command: Command, mode: &mut Mode) -> Result<Flow> {
         Command::Init(args) => init::run(&args)?,
         Command::Core { command } => core::run(command, mode)?,
         Command::Robot { command } => robot::run(command)?,
+        Command::Ml { command } => ml::run(command)?,
         Command::Gc(args) => gc::run(&args)?,
         Command::Config { command } => config::run(command.unwrap_or_default())?,
         Command::Exit => return Ok(Flow::Exit),
