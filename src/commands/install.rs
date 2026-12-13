@@ -59,6 +59,10 @@ pub fn run(args: &InstallArgs) -> Result<()> {
 fn write_atomically(rc: &Path, text: &str) -> Result<()> {
     let target = match fs::canonicalize(rc) {
         Ok(target) => target,
+        // A symlink to a missing file would be replaced by a regular file.
+        Err(err) if err.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(rc).is_ok() => {
+            bail!("{} is a symlink to a missing file", rc.display())
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => rc.to_path_buf(),
         Err(err) => return Err(err.into()),
     };
@@ -270,6 +274,18 @@ mod tests {
         }
         #[cfg(not(unix))]
         write_atomically(&real, "new\n").unwrap();
+        #[cfg(unix)]
+        {
+            let dangling = dir.path().join("dangling");
+            std::os::unix::fs::symlink(dir.path().join("missing"), &dangling).unwrap();
+            assert!(write_atomically(&dangling, "x\n").is_err());
+            assert!(
+                fs::symlink_metadata(&dangling)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
         assert_eq!(fs::read_to_string(&real).unwrap(), "new\n");
     }
 
