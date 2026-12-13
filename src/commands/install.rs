@@ -138,7 +138,7 @@ fn with_alias(text: &str, line: &str) -> String {
     let mut lines: Vec<&str> = Vec::new();
     let mut replaced = false;
     for current in text.lines() {
-        if is_solo_alias(current) {
+        if current.trim() == line || is_solo_alias(current) {
             if !replaced {
                 lines.push(line);
                 replaced = true;
@@ -159,11 +159,14 @@ fn with_alias(text: &str, line: &str) -> String {
     out
 }
 
-/// A line that is only `alias solo=<value>`. Lines with more on them, like
-/// `alias solo=x; fi`, are left alone so the rest of the line survives; the
-/// alias appended at the end of the file then wins because it comes later.
+/// A line that is only `alias solo=<value>`. Lines that may hold more, like
+/// `alias solo=x; fi` or `alias solo=x;fi`, are left alone so the rest of the
+/// line survives; the alias appended at the end of the file then wins because
+/// it comes later. Any shell operator character counts as "more", even inside
+/// quotes, to stay on the safe side.
 fn is_solo_alias(line: &str) -> bool {
     line.trim_start().starts_with("alias solo=")
+        && !line.contains(|c| ";&|<>()`#\n".contains(c))
         && shlex::split(line).is_some_and(|words| words.len() == 2)
 }
 
@@ -205,8 +208,15 @@ mod tests {
 
     #[test]
     fn keeps_lines_with_more_commands() {
-        let old = "if true; then alias solo='/old'; fi\nalias solo=/old; echo hi\n";
+        let old = "if true; then alias solo='/old'; fi\nalias solo=/old; echo hi\nalias solo=/old;fi\nalias solo=/old&&x\n";
         assert_eq!(with_alias(old, LINE), format!("{old}\n{MARKER}\n{LINE}\n"));
+    }
+
+    #[test]
+    fn replaces_its_own_line_even_with_operators_in_the_path() {
+        let line = alias_line(Path::new("/odd;dir/solo"));
+        let once = with_alias("", &line);
+        assert_eq!(with_alias(&once, &line), once);
     }
 
     #[test]
