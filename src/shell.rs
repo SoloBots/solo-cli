@@ -1,11 +1,19 @@
 //! Interactive `solo>` session, started when `solo` runs without arguments.
 
+use std::path::PathBuf;
+
 use anyhow::Result;
 use clap::Parser;
-use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
+use rustyline::{Config as EditorConfig, DefaultEditor};
 
 use crate::commands::{self, Cli, Flow};
+use crate::config::Config;
+
+/// File next to the config that keeps the prompt history between sessions.
+const HISTORY_FILE_NAME: &str = "history";
+/// How many lines of history to keep.
+const HISTORY_SIZE: usize = 1000;
 
 /// Which command group the prompt is in. Commands typed in a mode are
 /// prefixed with that group, so `status` in core mode runs `core status`.
@@ -34,7 +42,17 @@ impl Mode {
 
 pub fn run(start: Mode) -> Result<()> {
     println!("Welcome to solo! Type `help` for commands, `exit` or Ctrl+D to leave.");
-    let mut editor = DefaultEditor::new()?;
+    let config = EditorConfig::builder()
+        .max_history_size(HISTORY_SIZE)?
+        .history_ignore_dups(true)?
+        .auto_add_history(false)
+        .build();
+    let mut editor = DefaultEditor::with_config(config)?;
+    let history = history_path();
+    if let Some(path) = &history {
+        // A missing file just means there is no history yet.
+        let _ = editor.load_history(path);
+    }
     let mut mode = start;
 
     loop {
@@ -47,7 +65,20 @@ pub fn run(start: Mode) -> Result<()> {
         if line.is_empty() {
             continue;
         }
-        let _ = editor.add_history_entry(line);
+
+        // `exit` stays out of the history, so Up after a restart brings back
+        // the last real command.
+        let leaving = matches!(line.split_whitespace().next(), Some("exit" | "quit"));
+        if !leaving
+            && editor.add_history_entry(line).unwrap_or(false)
+            && let Some(path) = &history
+        {
+            // Appending after every line keeps the history when the session is
+            // killed and merges it with other sessions running at the same time.
+            if let Err(err) = editor.append_history(path) {
+                eprintln!("⚠️  could not save history to {}: {err}", path.display());
+            }
+        }
 
         let Some(words) = split_words(line) else {
             eprintln!("error: unmatched quote");
@@ -76,6 +107,14 @@ pub fn run(start: Mode) -> Result<()> {
     }
     println!("Goodbye!");
     Ok(())
+}
+
+/// Where the history is stored, creating its folder. `None` if there is no
+/// usable config directory, in which case history only lasts for the session.
+fn history_path() -> Option<PathBuf> {
+    let dir = Config::dir().ok()?;
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join(HISTORY_FILE_NAME))
 }
 
 /// Splits a command line into words, honouring quotes.

@@ -4,6 +4,7 @@ pub mod config;
 pub mod core;
 pub mod gc;
 pub mod init;
+pub mod install;
 pub mod ml;
 pub mod robot;
 
@@ -30,6 +31,8 @@ pub struct Cli {
 pub enum Command {
     /// Check dependencies, clone the team repositories and remember where they are
     Init(init::InitArgs),
+    /// Add a `solo` alias for the release build to ~/.bashrc
+    Install(install::InstallArgs),
     /// Work with the solo-core robot software (no subcommand opens a core session)
     Core {
         #[command(subcommand)]
@@ -69,6 +72,7 @@ pub enum Flow {
 pub fn run(command: Command, mode: &mut Mode) -> Result<Flow> {
     match command {
         Command::Init(args) => init::run(&args)?,
+        Command::Install(args) => install::run(&args)?,
         Command::Core { command } => core::run(command, mode)?,
         Command::Robot { command } => robot::run(command)?,
         Command::Ml { command } => ml::run(command)?,

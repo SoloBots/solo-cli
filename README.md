@@ -58,6 +58,15 @@ cargo install --git https://github.com/SoloBots/solo-cli
 cargo install --path .
 ```
 
+Or keep using the build in your clone: `solo install` adds
+`alias solo=<clone>/target/release/solo` to `~/.bashrc`, so `solo` always runs
+your latest `cargo build --release`:
+
+```sh
+cargo build --release
+./target/release/solo install
+```
+
 ## Quick start
 
 ```sh
