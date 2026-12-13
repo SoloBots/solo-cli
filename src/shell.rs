@@ -68,14 +68,15 @@ pub fn run(start: Mode) -> Result<()> {
 
         // `exit` stays out of the history, so Up after a restart brings back
         // the last real command.
-        let leaving = matches!(line.split_whitespace().next(), Some("exit" | "quit"));
-        if !leaving
-            && editor.add_history_entry(line).unwrap_or(false)
-            && let Some(path) = &history
-        {
+        let leaving = split_words(line).is_some_and(|words| is_exit(&words));
+        if !leaving {
+            let _ = editor.add_history_entry(line);
             // Appending after every line keeps the history when the session is
             // killed and merges it with other sessions running at the same time.
-            if let Err(err) = editor.append_history(path) {
+            // It writes nothing when no entry is waiting to be saved.
+            if let Some(path) = &history
+                && let Err(err) = editor.append_history(path)
+            {
                 eprintln!("⚠️  could not save history to {}: {err}", path.display());
             }
         }
@@ -114,7 +115,16 @@ pub fn run(start: Mode) -> Result<()> {
 fn history_path() -> Option<PathBuf> {
     let dir = Config::dir().ok()?;
     std::fs::create_dir_all(&dir).ok()?;
-    Some(dir.join(HISTORY_FILE_NAME))
+    let path = dir.join(HISTORY_FILE_NAME);
+    // Create the file without truncating it. rustyline creates a missing file
+    // with a plain truncating create before it locks it, which could wipe what
+    // another session just saved.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&path)
+        .ok()?;
+    Some(path)
 }
 
 /// Splits a command line into words, honouring quotes.

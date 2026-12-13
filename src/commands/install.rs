@@ -1,7 +1,7 @@
 //! `solo install`: add a `solo` alias for the release build to `~/.bashrc`.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -44,12 +44,35 @@ pub fn run(args: &InstallArgs) -> Result<()> {
         println!("✅ {} already has {line}", rc.display());
         return Ok(());
     }
-    fs::write(&rc, new).with_context(|| format!("failed to write {}", rc.display()))?;
+    write_atomically(&rc, &new).with_context(|| format!("failed to write {}", rc.display()))?;
     println!("✅ Added to {}:\n  {line}", rc.display());
     println!(
         "Run `source {}` or open a new terminal to use it.",
         rc.display()
     );
+    Ok(())
+}
+
+/// Writes through a temporary file next to the target, so a failed write never
+/// leaves a half written startup file. Follows a symlinked `rc` to the file it
+/// points at and keeps that file's permissions.
+fn write_atomically(rc: &Path, text: &str) -> Result<()> {
+    let target = match fs::canonicalize(rc) {
+        Ok(target) => target,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => rc.to_path_buf(),
+        Err(err) => return Err(err.into()),
+    };
+    let dir = match target.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(text.as_bytes())?;
+    temp.as_file().sync_all()?;
+    if let Ok(meta) = fs::metadata(&target) {
+        fs::set_permissions(temp.path(), meta.permissions())?;
+    }
+    temp.persist(&target)?;
     Ok(())
 }
 
@@ -84,9 +107,25 @@ fn debug_target_dir(exe: &Path) -> Option<&Path> {
         .flatten()
 }
 
+/// The alias value is itself a command that bash splits again when the alias
+/// expands, so the path is quoted twice: once as a command word, and that
+/// command once more as the value of the assignment.
 fn alias_line(binary: &Path) -> String {
-    let path = binary.to_string_lossy().replace('\'', r"'\''");
-    format!("alias solo='{path}'")
+    let command = shell_quote(&binary.to_string_lossy());
+    format!("alias solo={}", shell_quote(&command))
+}
+
+/// Quotes `word` for a POSIX shell. Plain paths stay unquoted for readability.
+fn shell_quote(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+:@%,".contains(c));
+    if plain {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
 }
 
 /// Puts `line` in place of the first existing `alias solo=` and drops any
@@ -116,15 +155,19 @@ fn with_alias(text: &str, line: &str) -> String {
     out
 }
 
+/// A line that is only `alias solo=<value>`. Lines with more on them, like
+/// `alias solo=x; fi`, are left alone so the rest of the line survives; the
+/// alias appended at the end of the file then wins because it comes later.
 fn is_solo_alias(line: &str) -> bool {
     line.trim_start().starts_with("alias solo=")
+        && shlex::split(line).is_some_and(|words| words.len() == 2)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const LINE: &str = "alias solo='/home/robot/solo-cli/target/release/solo'";
+    const LINE: &str = "alias solo=/home/robot/solo-cli/target/release/solo";
 
     #[test]
     fn appends_to_a_file_without_alias() {
@@ -157,11 +200,77 @@ mod tests {
     }
 
     #[test]
+    fn keeps_lines_with_more_commands() {
+        let old = "if true; then alias solo='/old'; fi\nalias solo=/old; echo hi\n";
+        assert_eq!(with_alias(old, LINE), format!("{old}\n{MARKER}\n{LINE}\n"));
+    }
+
+    #[test]
     fn quotes_paths() {
+        assert_eq!(alias_line(Path::new("/opt/solo")), "alias solo=/opt/solo");
         assert_eq!(
-            alias_line(Path::new("/home/o'neil/solo")),
-            r"alias solo='/home/o'\''neil/solo'"
+            alias_line(Path::new("/a b/solo")),
+            r"alias solo=''\''/a b/solo'\'''"
         );
+    }
+
+    /// Defines the alias in bash and runs it, for paths that need quoting.
+    #[cfg(unix)]
+    #[test]
+    fn alias_runs_in_bash() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if which::which("bash").is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["plain", "with space", "o'neil", "a\"b$c"] {
+            let folder = dir.path().join(name);
+            fs::create_dir(&folder).unwrap();
+            let binary = folder.join("solo");
+            fs::write(&binary, "#!/bin/sh\necho ran \"$@\"\n").unwrap();
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+            let script = format!(
+                "shopt -s expand_aliases\n{}\nsolo ok\n",
+                alias_line(&binary)
+            );
+            let out = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "ran ok\n",
+                "path {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn writes_through_symlinks_and_keeps_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::write(&real, "old\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            write_atomically(&link, "new\n").unwrap();
+            assert!(
+                fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(
+                fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        #[cfg(not(unix))]
+        write_atomically(&real, "new\n").unwrap();
+        assert_eq!(fs::read_to_string(&real).unwrap(), "new\n");
     }
 
     #[test]
