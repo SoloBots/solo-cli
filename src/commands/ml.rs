@@ -534,6 +534,20 @@ fn full_command(task: &task::Task, args: &[String]) -> Result<String> {
     Ok(command)
 }
 
+/// Program arguments of a local run: the task's command split like a POSIX shell would,
+/// then the extra arguments as they are. `uv` gets them directly, so no shell is needed
+/// (Windows has none by default).
+fn local_argv(task: &task::Task, args: &[String]) -> Result<Vec<String>> {
+    let mut argv = shlex::split(&task.command).with_context(|| {
+        format!(
+            "could not split the command of {} into arguments: {}",
+            task.name, task.command
+        )
+    })?;
+    argv.extend(args.iter().cloned());
+    Ok(argv)
+}
+
 /// Environment of a local run: what the job script would set that makes sense here.
 fn local_env(task: &task::Task, git_sha: &str) -> BTreeMap<String, String> {
     let mut env = BTreeMap::from([
@@ -550,6 +564,7 @@ fn run_local(args: &RunArgs) -> Result<()> {
     let config = Config::load()?;
     let repo = ml_repo(&config)?.to_path_buf();
     let task = task::load(&repo, &args.task)?;
+    let argv = local_argv(&task, &args.args)?;
     let command = format!("uv run {}", full_command(&task, &args.args)?);
     let dir = repo.join(&task.dir);
     let env = local_env(&task, &snapshot::git_sha(&repo)?);
@@ -564,13 +579,18 @@ fn run_local(args: &RunArgs) -> Result<()> {
         }
         return Ok(());
     }
-    let status = std::process::Command::new("bash")
-        .arg("-c")
-        .arg(&command)
+    let status = std::process::Command::new("uv")
+        .arg("run")
+        .args(&argv)
         .current_dir(&dir)
         .envs(&env)
         .status()
-        .with_context(|| format!("could not start bash in {}", dir.display()))?;
+        .with_context(|| {
+            format!(
+                "could not start uv in {} (is it installed? https://docs.astral.sh/uv/)",
+                dir.display()
+            )
+        })?;
     if !status.success() {
         bail!("{} stopped: {status}", task.name);
     }
@@ -1212,6 +1232,10 @@ mod tests {
         assert_eq!(
             full_command(&task, &args).unwrap(),
             "python embed.py --dataset 'my frames'"
+        );
+        assert_eq!(
+            local_argv(&task, &args).unwrap(),
+            ["python", "embed.py", "--dataset", "my frames"]
         );
         let env = local_env(&task, "abc123");
         assert_eq!(env["SOLO_TASK"], "embed");
