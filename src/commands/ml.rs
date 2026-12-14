@@ -173,7 +173,8 @@ pub fn run(command: MlCommand) -> Result<()> {
         MlCommand::Run(args) => submit(&args),
         MlCommand::Check => with_cluster(async |c| check(c).await),
         MlCommand::Status(args) => with_cluster(async |c| status(c, &args).await),
-        MlCommand::Logs(args) => with_cluster(async |c| logs(c, &args).await),
+        // `logs` handles Ctrl+C itself, so following can end with its own message.
+        MlCommand::Logs(args) => connect_and(async |c| logs(c, &args).await),
         MlCommand::Cancel(args) => with_cluster(async |c| cancel(c, &args).await),
         MlCommand::Pull(args) => with_cluster(async |c| pull(c, &args).await),
         MlCommand::Clean(args) => with_cluster(async |c| clean(c, &args).await),
@@ -449,8 +450,17 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .context("failed to start the async runtime")
 }
 
-/// Connects, runs `action` and disconnects.
+/// Connects, runs `action` and disconnects. Ctrl+C in the interactive session
+/// stops `action`.
 fn with_cluster<F>(action: F) -> Result<()>
+where
+    F: AsyncFnOnce(&Cluster) -> Result<()>,
+{
+    connect_and(async |cluster| interrupt::cancellable(action(cluster)).await)
+}
+
+/// Like [`with_cluster`], but leaves Ctrl+C handling to `action`.
+fn connect_and<F>(action: F) -> Result<()>
 where
     F: AsyncFnOnce(&Cluster) -> Result<()>,
 {
@@ -458,7 +468,7 @@ where
     let hpc = hpc_config(&config)?;
     runtime()?.block_on(async move {
         let cluster = interrupt::cancellable(connect(hpc)).await?;
-        let result = interrupt::cancellable(action(&cluster)).await;
+        let result = action(&cluster).await;
         let _ = cluster.session.close().await;
         result
     })
@@ -821,7 +831,7 @@ async fn status(cluster: &Cluster, args: &StatusArgs) -> Result<()> {
 }
 
 async fn logs(cluster: &Cluster, args: &LogsArgs) -> Result<()> {
-    let listing = cluster.listing().await?;
+    let listing = interrupt::cancellable(cluster.listing()).await?;
     let run = listing.resolve(args.target.run.as_deref())?;
     let dir = run.dir(cluster.root());
     eprintln!("📜 {} (job {})", run.name(), run.job_id().unwrap_or("-"));
@@ -834,7 +844,7 @@ async fn logs(cluster: &Cluster, args: &LogsArgs) -> Result<()> {
         "if [ -f {log} ]; then tail -n {} {log}; else echo 'No {LOG_FILE} yet, the job has probably not started.' >&2; fi",
         args.lines
     );
-    let status = cluster.stream(&script, None).await?;
+    let status = interrupt::cancellable(cluster.stream(&script, None)).await?;
     if status != 0 {
         bail!("could not read {dir}/{LOG_FILE} (tail exit status {status})");
     }

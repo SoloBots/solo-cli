@@ -8,7 +8,6 @@
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use anyhow::{Result, bail};
 use tokio::sync::Notify;
@@ -72,47 +71,23 @@ pub async fn wait() {
 
 /// Runs `future` until it finishes or Ctrl+C is pressed. Dropping the future
 /// on Ctrl+C closes its SSH channels, which stops the remote command.
-///
-/// After Ctrl+C the future gets a short grace period, so a command that
-/// handles Ctrl+C itself (like following a log) can finish cleanly even if the
-/// handler fired between its own check and ours.
+/// Commands that want to end with their own message on Ctrl+C (like
+/// following a log) select on [`wait`] themselves and are not wrapped in this.
 pub async fn cancellable<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
-    let mut future = std::pin::pin!(future);
     tokio::select! {
-        biased;
-        result = &mut future => return result,
-        () = wait() => {}
-    }
-    match tokio::time::timeout(GRACE, future).await {
-        Ok(result) => result,
-        Err(_) => bail!("interrupted"),
+        result = future => result,
+        () = wait() => bail!("interrupted"),
     }
 }
-
-const GRACE: Duration = Duration::from_millis(200);
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A command that notices Ctrl+C itself keeps its own result, even when the
-    /// press lands after it was polled.
     #[tokio::test]
-    async fn ctrl_c_cancels_commands() {
+    async fn ctrl_c_stops_a_command() {
         let command = async {
-            // Polled once (Pending) before the press arrives.
             tokio::task::yield_now().await;
-            set_pressed(true);
-            WAKE.notify_waiters();
-            wait().await;
-            Ok("stopped cleanly")
-        };
-        let result = cancellable(command).await;
-        reset();
-        assert_eq!(result.unwrap(), "stopped cleanly");
-
-        // Other commands stop after the grace period.
-        let command = async {
             set_pressed(true);
             WAKE.notify_waiters();
             std::future::pending::<()>().await;
@@ -121,5 +96,10 @@ mod tests {
         let result = cancellable(command).await;
         reset();
         assert!(result.unwrap_err().to_string().contains("interrupted"));
+    }
+
+    #[tokio::test]
+    async fn finished_commands_keep_their_result() {
+        assert_eq!(cancellable(async { Ok(5) }).await.unwrap(), 5);
     }
 }
