@@ -3,10 +3,14 @@
 //! The packet layout follows `RoboCupGameControlData.h` (version 20) from the
 //! RoboCup Humanoid League GameController. All multi-byte fields are little endian.
 
+use std::io;
 use std::net::{Ipv4Addr, UdpSocket};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Args;
+
+use crate::interrupt;
 
 pub const GAMECONTROLLER_DATA_PORT: u16 = 3838;
 pub const GAMECONTROLLER_STRUCT_HEADER: &[u8; 4] = b"RGme";
@@ -29,9 +33,29 @@ pub fn run(args: &GcArgs) -> Result<()> {
         args.port
     );
 
+    // Wake up regularly to notice Ctrl+C in the interactive session.
+    socket.set_read_timeout(Some(Duration::from_millis(200)))?;
+
     let mut buf = [0u8; 2048];
     loop {
-        let (len, src) = socket.recv_from(&mut buf)?;
+        if interrupt::pressed() {
+            println!("⏹️  Stopped listening");
+            return Ok(());
+        }
+        let (len, src) = match socket.recv_from(&mut buf) {
+            Ok(received) => received,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
         let Some(data) = GameControlData::parse(&buf[..len]) else {
             continue;
         };

@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 
 use crate::config::Config;
+use crate::interrupt;
 use crate::repos;
 use crate::robot::manifest::{FileCopy, MANIFEST_PATH, Manifest};
 use crate::robot::ssh::{Auth, Session, quote};
@@ -94,13 +95,13 @@ fn init(args: &InitArgs) -> Result<()> {
     }
 
     let login = Login::ask(&args.connect, manifest.needs_root())?;
-    runtime()?.block_on(install(&login, &manifest))
+    runtime()?.block_on(interrupt::cancellable(install(&login, &manifest)))
 }
 
 fn check(args: &ConnectArgs) -> Result<()> {
     let manifest = load_manifest()?;
     let login = Login::ask(args, false)?;
-    let missing = runtime()?.block_on(find_missing(&login, &manifest))?;
+    let missing = runtime()?.block_on(interrupt::cancellable(find_missing(&login, &manifest)))?;
 
     for file in &manifest.files {
         if missing.contains(&file.target) {

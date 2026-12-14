@@ -13,6 +13,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
+use crate::interrupt;
 use crate::repos;
 
 /// The files of one run, packed and ready to upload.
@@ -126,6 +127,10 @@ fn pack(repo: &Path, files: &[String]) -> Result<Vec<u8>> {
     let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
     builder.mode(tar::HeaderMode::Deterministic);
     for file in files {
+        // Large checkouts take a while; let Ctrl+C in the session stop here.
+        if interrupt::pressed() {
+            bail!("interrupted");
+        }
         let path = repo.join(file);
         let metadata = fs::symlink_metadata(&path)
             .with_context(|| format!("could not read {}", path.display()))?;

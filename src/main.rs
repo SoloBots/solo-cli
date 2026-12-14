@@ -2,6 +2,7 @@
 
 mod commands;
 mod config;
+mod interrupt;
 mod ml;
 mod repos;
 mod robot;
