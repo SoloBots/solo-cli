@@ -10,6 +10,7 @@ publish = false
 anyhow = "1.0.105"
 clap = { version = "4.6.1", features = ["derive"] }
 crossterm = "0.29.0"
+ctrlc = "3.5.4"
 dialoguer = "0.11"
 dirs = "7.0.0"
 flate2 = "1.1.11"
@@ -21,6 +22,6 @@ serde = { version = "1.0.229", features = ["derive"] }
 shlex = "2.0.1"
 tar = "0.4.46"
 tempfile = "3.27.0"
-tokio = { version = "1.54.1", features = ["rt", "io-util", "net", "time"] }
+tokio = { version = "1.54.1", features = ["rt", "io-util", "macros", "net", "time"] }
 toml = "1.2.3"
 which = "8.0.5"

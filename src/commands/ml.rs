@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 
 use crate::config::{Config, HpcConfig};
+use crate::interrupt;
 use crate::ml::runs::{self, CleanRules, LOG_FILE, Listing, MARKER_FILE, Marker, Run, SCRIPT_FILE};
 use crate::ml::task::{self, RunSettings};
 use crate::ml::{is_safe_remote_path, snapshot};
@@ -456,8 +457,8 @@ where
     let config = Config::load()?;
     let hpc = hpc_config(&config)?;
     runtime()?.block_on(async move {
-        let cluster = connect(hpc).await?;
-        let result = action(&cluster).await;
+        let cluster = interrupt::cancellable(connect(hpc)).await?;
+        let result = interrupt::cancellable(action(&cluster)).await;
         let _ = cluster.session.close().await;
         result
     })
@@ -599,8 +600,8 @@ fn submit(args: &RunArgs) -> Result<()> {
     let task_dir = task.dir.clone();
 
     runtime()?.block_on(async move {
-        let cluster = connect(hpc).await?;
-        let result = upload_and_submit(
+        let cluster = interrupt::cancellable(connect(hpc)).await?;
+        let result = interrupt::cancellable(upload_and_submit(
             &cluster,
             &run_dir,
             &task_dir,
@@ -608,7 +609,7 @@ fn submit(args: &RunArgs) -> Result<()> {
             &script,
             marker,
             sync,
-        )
+        ))
         .await;
         let result = match result {
             Ok(job_id) => {
@@ -717,15 +718,20 @@ uv sync --frozen
 
 async fn follow_log(cluster: &Cluster, run_dir: &str, lines: u32) -> Result<()> {
     println!("📜 Following {LOG_FILE} (Ctrl+C stops following, the job keeps running)\n");
-    let status = cluster
-        .stream(
-            &format!(
-                "tail -n {lines} -F {}",
-                quote(&format!("{run_dir}/{LOG_FILE}"))
-            ),
-            None,
-        )
-        .await?;
+    let command = format!(
+        "tail -n {lines} -F {}",
+        quote(&format!("{run_dir}/{LOG_FILE}"))
+    );
+    let tail = cluster.stream(&command, None);
+    // Ctrl+C in the interactive session ends up here; on the command line it
+    // ends the process, which also stops following.
+    let status = tokio::select! {
+        status = tail => status?,
+        () = interrupt::wait() => {
+            println!("\n⏹️  Stopped following, the job keeps running");
+            return Ok(());
+        }
+    };
     if status != 0 {
         bail!("could not read {run_dir}/{LOG_FILE} (tail exit status {status})");
     }

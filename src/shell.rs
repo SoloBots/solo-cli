@@ -9,6 +9,7 @@ use rustyline::{Config as EditorConfig, DefaultEditor};
 
 use crate::commands::{self, Cli, Flow};
 use crate::config::Config;
+use crate::interrupt;
 
 /// File next to the config that keeps the prompt history between sessions.
 const HISTORY_FILE_NAME: &str = "history";
@@ -53,14 +54,22 @@ pub fn run(start: Mode) -> Result<()> {
         // A missing file just means there is no history yet.
         let _ = editor.load_history(path);
     }
+    // Ctrl+C stops the running command instead of the whole session.
+    if let Err(err) = interrupt::install() {
+        eprintln!("⚠️  could not catch Ctrl+C, it will end the session: {err}");
+    }
     let mut mode = start;
 
     loop {
         let line = match editor.readline(mode.prompt()) {
             Ok(line) => line,
-            Err(ReadlineError::Interrupted | ReadlineError::Eof) => break,
+            // Ctrl+C at the prompt drops the line, like in bash.
+            Err(ReadlineError::Interrupted) => continue,
+            Err(ReadlineError::Eof) => break,
             Err(err) => return Err(err.into()),
         };
+        // A Ctrl+C pressed during the last command must not stop the next one.
+        interrupt::reset();
         let line = line.trim();
         if line.is_empty() {
             continue;
