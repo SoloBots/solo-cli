@@ -139,6 +139,9 @@ pub struct PullArgs {
     /// Local folder (default: <solo-ml>/pulled/<task>/<run id>)
     #[arg(long, value_name = "DIR")]
     pub to: Option<PathBuf>,
+    /// Download the whole run folder even if the task lists `[files] results`
+    #[arg(long, conflicts_with = "paths")]
+    pub all: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -526,7 +529,7 @@ fn submit(args: &RunArgs) -> Result<()> {
         task.slurm.gpus = gpus;
     }
 
-    let snapshot = snapshot::create(&repo, &task.exclude)?;
+    let snapshot = snapshot::create(&repo, &task.exclude, &task.include)?;
     let size = snapshot.archive.len();
     let started = runs::now();
     let run_id = format!("{}-{}", runs::stamp(started), snapshot.git_sha);
@@ -876,6 +879,50 @@ async fn pull(cluster: &Cluster, args: &PullArgs) -> Result<()> {
     let listing = cluster.listing().await?;
     let run = listing.resolve(args.target.run.as_deref())?;
 
+    // A task with `[files] results` gets just those, back into its local task folder.
+    let results = if args.paths.is_empty() && args.to.is_none() && !args.all {
+        let repo = ml_repo(&config)?;
+        match task::load(repo, &run.task) {
+            Ok(task) => task.results,
+            Err(err) => {
+                println!("⚠️  {err:#}\n   Downloading the whole run instead.");
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    if !results.is_empty() {
+        if listing.is_active(run) {
+            println!(
+                "⚠️  {} is still running, its results may be incomplete.",
+                run.name()
+            );
+        }
+        let repo = ml_repo(&config)?;
+        println!(
+            "⬇️  Downloading {} of {} into {}",
+            results.join(", "),
+            run.name(),
+            repo.display()
+        );
+        let quoted: Vec<String> = results.iter().map(|path| quote(path)).collect();
+        // Leave out results the job has not written (yet) instead of failing on them.
+        let script = format!(
+            "cd {} && set -- && for p in {}; do if [ -e \"$p\" ]; then set -- \"$@\" \"$p\"; fi; done && \
+             if [ $# -eq 0 ]; then echo 'the run has no results yet' >&2; exit 3; fi && \
+             tar -czf - -- \"$@\"",
+            quote(&run.dir(cluster.root())),
+            quoted.join(" ")
+        );
+        let size = download(cluster, &script, repo).await?;
+        println!("✅ {} downloaded:", human_size(size));
+        for path in &results {
+            println!("   {}", repo.join(path).display());
+        }
+        return Ok(());
+    }
+
     let dest = match &args.to {
         Some(dir) => dir.clone(),
         None => ml_repo(&config)?
@@ -898,19 +945,23 @@ async fn pull(cluster: &Cluster, args: &PullArgs) -> Result<()> {
     };
 
     println!("⬇️  Downloading {} to {}", run.name(), dest.display());
+    let script = format!(
+        "cd {} && tar -czf - --exclude=./.venv --exclude=.venv -- {paths}",
+        quote(&run.dir(cluster.root()))
+    );
+    let size = download(cluster, &script, &dest).await?;
+    println!("✅ {} downloaded to {}", human_size(size), dest.display());
+    Ok(())
+}
+
+/// Runs `script` (which writes a `.tar.gz` to stdout) on the cluster and unpacks it into
+/// `dest`. Returns the compressed size.
+async fn download(cluster: &Cluster, script: &str, dest: &Path) -> Result<u64> {
     let mut archive = tempfile::tempfile().context("could not create a temporary file")?;
     let mut stderr = Vec::new();
     let status = cluster
         .session
-        .exec_streaming(
-            &format!(
-                "cd {} && tar -czf - --exclude=./.venv --exclude=.venv -- {paths}",
-                quote(&run.dir(cluster.root()))
-            ),
-            None,
-            &mut archive,
-            &mut stderr,
-        )
+        .exec_streaming(script, None, &mut archive, &mut stderr)
         .await?;
     if status != 0 {
         bail!(
@@ -921,12 +972,11 @@ async fn pull(cluster: &Cluster, args: &PullArgs) -> Result<()> {
     let size = archive.metadata().map(|m| m.len()).unwrap_or(0);
     use std::io::Seek;
     archive.rewind()?;
-    fs::create_dir_all(&dest).with_context(|| format!("could not create {}", dest.display()))?;
+    fs::create_dir_all(dest).with_context(|| format!("could not create {}", dest.display()))?;
     tar::Archive::new(flate2::read::GzDecoder::new(archive))
-        .unpack(&dest)
+        .unpack(dest)
         .with_context(|| format!("could not unpack into {}", dest.display()))?;
-    println!("✅ {} downloaded to {}", human_size(size), dest.display());
-    Ok(())
+    Ok(size)
 }
 
 async fn clean(cluster: &Cluster, args: &CleanArgs) -> Result<()> {
