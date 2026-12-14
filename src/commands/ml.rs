@@ -915,10 +915,20 @@ async fn pull(cluster: &Cluster, args: &PullArgs) -> Result<()> {
             quote(&run.dir(cluster.root())),
             quoted.join(" ")
         );
-        let size = download(cluster, &script, repo).await?;
+        // Unpack next to the task first, then swap each result in whole, so files left
+        // over from an earlier pull never mix with this run's results.
+        let staging = tempfile::Builder::new()
+            .prefix(".solo-pull-")
+            .tempdir_in(repo)
+            .context("could not create a temporary folder in the solo-ml checkout")?;
+        let size = download(cluster, &script, staging.path()).await?;
         println!("✅ {} downloaded:", human_size(size));
         for path in &results {
-            println!("   {}", repo.join(path).display());
+            if replace_with(&staging.path().join(path), &repo.join(path))? {
+                println!("   {}", repo.join(path).display());
+            } else {
+                println!("   {} (not in this run, left as it was)", path);
+            }
         }
         return Ok(());
     }
@@ -952,6 +962,29 @@ async fn pull(cluster: &Cluster, args: &PullArgs) -> Result<()> {
     let size = download(cluster, &script, &dest).await?;
     println!("✅ {} downloaded to {}", human_size(size), dest.display());
     Ok(())
+}
+
+/// Moves `new` to `target`, replacing whatever was at `target`. False if `new` is missing.
+fn replace_with(new: &Path, target: &Path) -> Result<bool> {
+    match fs::symlink_metadata(new) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err).with_context(|| format!("could not read {}", new.display())),
+    }
+    match fs::symlink_metadata(target) {
+        Ok(old) if old.is_dir() => fs::remove_dir_all(target),
+        Ok(_) => fs::remove_file(target),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+    .with_context(|| format!("could not remove the old {}", target.display()))?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("could not create {}", parent.display()))?;
+    }
+    fs::rename(new, target)
+        .with_context(|| format!("could not move the results to {}", target.display()))?;
+    Ok(true)
 }
 
 /// Runs `script` (which writes a `.tar.gz` to stdout) on the cluster and unpacks it into
@@ -1069,6 +1102,30 @@ fn human_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pulled_results_replace_the_old_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join("staging/tasks/a/out");
+        let target = dir.path().join("tasks/a/out");
+        fs::create_dir_all(&new).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(new.join("1.npz"), "new").unwrap();
+        fs::write(target.join("1.npz"), "old").unwrap();
+        fs::write(target.join("stale.npz"), "old").unwrap();
+
+        assert!(replace_with(&new, &target).unwrap());
+        assert_eq!(fs::read_to_string(target.join("1.npz")).unwrap(), "new");
+        assert!(!target.join("stale.npz").exists());
+        assert!(!new.exists());
+
+        let missing = dir.path().join("staging/tasks/a/missing");
+        assert!(!replace_with(&missing, &target).unwrap());
+        assert!(
+            target.join("1.npz").exists(),
+            "a missing result leaves the old one"
+        );
+    }
 
     #[test]
     fn sizes_are_readable() {
