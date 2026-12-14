@@ -2,7 +2,8 @@
 //!
 //! The file list comes from git (tracked files plus new files that are not ignored), so
 //! `.gitignore` decides what is left out and uncommitted changes are included. The task's
-//! `[files] exclude` patterns remove more on top.
+//! `[files] exclude` patterns remove more on top, and its `[files] include` paths bring
+//! back files that `.gitignore` hides (a dataset that must not end up in git).
 
 use std::fs;
 use std::io::Write;
@@ -27,11 +28,17 @@ pub struct Snapshot {
 /// Folder that `solo ml pull` downloads into by default. Never uploaded.
 pub const PULLED_DIR: &str = "pulled";
 
-/// Lists the files git knows about in `repo` (minus `exclude`) and packs them.
-pub fn create(repo: &Path, exclude: &[String]) -> Result<Snapshot> {
+/// Lists the files git knows about in `repo` plus the ignored files below `include`
+/// (paths from the repository root), minus `exclude`, and packs them.
+pub fn create(repo: &Path, exclude: &[String], include: &[String]) -> Result<Snapshot> {
     let filter = ExcludeFilter::new(exclude)?;
+    let mut listed = git_files(repo, &[])?;
+    if !include.is_empty() {
+        // Without paths this would list every ignored file (.venv, caches, ...).
+        listed.extend(git_files(repo, include)?);
+    }
     let mut files = Vec::new();
-    for path in git_files(repo)? {
+    for path in listed {
         if path.split('/').next() == Some(PULLED_DIR) || filter.is_excluded(&path) {
             continue;
         }
@@ -81,18 +88,19 @@ fn symlinked_parent(repo: &Path, path: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
-/// Tracked files plus new files that are not ignored, exactly as git names them.
-fn git_files(repo: &Path) -> Result<Vec<String>> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args([
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ])
+/// Without `ignored_below`: tracked files plus new files that are not ignored. With it:
+/// the untracked files below those paths that `.gitignore` hides. Exactly as git names them.
+fn git_files(repo: &Path, ignored_below: &[String]) -> Result<Vec<String>> {
+    let mut command = std::process::Command::new("git");
+    command.arg("-C").arg(repo).args(["ls-files", "-z"]);
+    if ignored_below.is_empty() {
+        command.args(["--cached", "--others", "--exclude-standard"]);
+    } else {
+        command.args(["--others", "--ignored", "--exclude-standard", "--"]);
+        // `:(literal)` so names with `*` or `[` are not read as patterns.
+        command.args(ignored_below.iter().map(|path| format!(":(literal){path}")));
+    }
+    let output = command
         .output()
         .context("failed to run git, is it installed?")?;
     if !output.status.success() {
@@ -280,7 +288,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink("/etc/hostname", root.join("tasks/a/link")).unwrap();
 
-        let snapshot = create(root, &patterns(&["*.pt"])).unwrap();
+        let snapshot = create(root, &patterns(&["*.pt"]), &[]).unwrap();
         let mut expected = vec![
             " spaced.txt",
             ".gitignore",
@@ -309,6 +317,42 @@ mod tests {
         assert_eq!(names, snapshot.files);
     }
 
+    #[test]
+    fn include_uploads_ignored_files_below_the_given_paths_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        fs::write(root.join(".gitignore"), "dataset/\n.venv/\n").unwrap();
+        fs::create_dir_all(root.join("tasks/a/dataset/sub")).unwrap();
+        fs::create_dir_all(root.join("tasks/a/.venv")).unwrap();
+        fs::create_dir_all(root.join("tasks/b/dataset")).unwrap();
+        fs::write(root.join("tasks/a/train.py"), "print(1)\n").unwrap();
+        fs::write(root.join("tasks/a/dataset/1.jpg"), "img").unwrap();
+        fs::write(root.join("tasks/a/dataset/sub/2.png"), "img").unwrap();
+        fs::write(root.join("tasks/a/dataset/old.pt"), "w").unwrap();
+        fs::write(root.join("tasks/a/.venv/x.py"), "x").unwrap();
+        fs::write(root.join("tasks/b/dataset/3.jpg"), "img").unwrap();
+
+        let without = create(root, &[], &[]).unwrap();
+        assert_eq!(without.files, vec![".gitignore", "tasks/a/train.py"]);
+
+        let with = create(
+            root,
+            &patterns(&["*.pt"]),
+            &patterns(&["tasks/a/dataset", "tasks/a/missing"]),
+        )
+        .unwrap();
+        assert_eq!(
+            with.files,
+            vec![
+                ".gitignore",
+                "tasks/a/dataset/1.jpg",
+                "tasks/a/dataset/sub/2.png",
+                "tasks/a/train.py",
+            ]
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn rejects_tracked_files_behind_a_symlinked_folder() {
@@ -323,7 +367,10 @@ mod tests {
         fs::write(outside.path().join("file.txt"), "outside").unwrap();
         std::os::unix::fs::symlink(outside.path(), root.join("tracked")).unwrap();
 
-        let err = create(root, &[]).err().expect("must refuse").to_string();
+        let err = create(root, &[], &[])
+            .err()
+            .expect("must refuse")
+            .to_string();
         assert!(err.contains("tracked is a symlink"), "{err}");
     }
 }

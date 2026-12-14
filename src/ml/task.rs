@@ -16,6 +16,8 @@
 //!
 //! [files]
 //! exclude = ["checkpoints"]
+//! include = ["dataset"]           # uploaded even though .gitignore hides it
+//! results = ["segmentations"]     # `solo ml pull` puts these into the local task folder
 //! ```
 //!
 //! `solo-ml.toml` at the repository root holds the defaults for every task in the same
@@ -68,6 +70,8 @@ impl SlurmFile {
 #[serde(default, deny_unknown_fields)]
 struct FilesFile {
     exclude: Vec<String>,
+    include: Vec<String>,
+    results: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -122,6 +126,12 @@ pub struct Task {
     pub env: BTreeMap<String, String>,
     /// Glob patterns of files never uploaded.
     pub exclude: Vec<String>,
+    /// Files and folders (relative to the repository root, inside the task folder) that are
+    /// uploaded even though `.gitignore` hides them, e.g. a local dataset.
+    pub include: Vec<String>,
+    /// Folders or files the job writes inside its task folder (relative to the repository
+    /// root). `solo ml pull` downloads just these, into the local task folder.
+    pub results: Vec<String>,
 }
 
 /// Every task in the repository, sorted by name. Broken task files are returned as errors
@@ -234,6 +244,19 @@ fn merge(repo: &Path, name: &str, task: TaskFile, defaults: DefaultsFile) -> Res
     let mut exclude = defaults.files.exclude;
     exclude.extend(task.files.exclude);
 
+    let task_paths = |key: &str, own: &[String], shared: &[String]| -> Result<Vec<String>> {
+        let mut paths = Vec::new();
+        for path in shared.iter().chain(own) {
+            let full = format!("{dir}/{}", check_task_path(key, path)?);
+            if !paths.contains(&full) {
+                paths.push(full);
+            }
+        }
+        Ok(paths)
+    };
+    let include = task_paths("include", &task.files.include, &defaults.files.include)?;
+    let results = task_paths("results", &task.files.results, &defaults.files.results)?;
+
     if task.command.trim().is_empty() {
         bail!("`command` is empty");
     }
@@ -247,7 +270,24 @@ fn merge(repo: &Path, name: &str, task: TaskFile, defaults: DefaultsFile) -> Res
         slurm,
         env,
         exclude,
+        include,
+        results,
     })
+}
+
+/// `[files] include` and `results` entries must stay inside the task folder.
+fn check_task_path<'a>(key: &str, path: &'a str) -> Result<&'a str> {
+    let clean = path.trim_start_matches("./").trim_end_matches('/');
+    if clean.is_empty()
+        || clean.starts_with('/')
+        || clean.contains('\\')
+        || clean
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        bail!("[files] {key} entry {path:?} must be a path inside the task folder");
+    }
+    Ok(clean)
 }
 
 /// Rejects names that are not valid shell variable names.
@@ -377,6 +417,8 @@ mod tests {
             OWN = "x"
             [files]
             exclude = ["*.pt"]
+            include = ["dataset/", "./extra.txt"]
+            results = ["out"]
             "#,
         );
         write(
@@ -406,8 +448,24 @@ mod tests {
         assert!(task.slurm.requeue);
         assert_eq!(task.env["SHARED"], "2");
         assert_eq!(task.exclude, vec![".venv", "*.pt"]);
+        assert_eq!(
+            task.include,
+            vec!["tasks/yolo/dataset", "tasks/yolo/extra.txt"]
+        );
+        assert_eq!(task.results, vec!["tasks/yolo/out"]);
         assert_eq!(task.dir, "tasks/yolo");
         assert_eq!(task.template, dir.path().join("slurm/job.sbatch"));
+    }
+
+    #[test]
+    fn include_must_stay_inside_the_task_folder() {
+        for bad in ["", "/etc", "../other", "data/../../x", "a//b", "."] {
+            assert!(
+                check_task_path("include", bad).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        assert_eq!(check_task_path("include", "./data/").unwrap(), "data");
     }
 
     #[test]
