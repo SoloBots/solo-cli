@@ -8,17 +8,23 @@
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use anyhow::{Result, bail};
+use tokio::sync::Notify;
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static PRESSED: AtomicBool = AtomicBool::new(false);
+/// Wakes every [`wait`] at the same moment, so nested waits agree on who saw
+/// the press first.
+static WAKE: Notify = Notify::const_new();
 
 /// Catches Ctrl+C from now on instead of letting it end the process.
 pub fn install() -> Result<()> {
     if !INSTALLED.swap(true, Ordering::SeqCst) {
-        ctrlc::set_handler(|| PRESSED.store(true, Ordering::SeqCst))?;
+        ctrlc::set_handler(|| {
+            PRESSED.store(true, Ordering::SeqCst);
+            WAKE.notify_waiters();
+        })?;
     }
     Ok(())
 }
@@ -36,8 +42,13 @@ pub fn pressed() -> bool {
 /// Resolves once Ctrl+C is pressed. Never resolves when no handler is
 /// installed, because then Ctrl+C ends the process anyway.
 pub async fn wait() {
-    while !pressed() {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    loop {
+        // Register before checking the flag, so a press in between still wakes us.
+        let woken = WAKE.notified();
+        if pressed() {
+            return;
+        }
+        woken.await;
     }
 }
 
