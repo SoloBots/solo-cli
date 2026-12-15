@@ -15,7 +15,6 @@ use crate::interrupt;
 use crate::repos;
 use crate::robot::manifest::{Build, DEPLOY_PATH, FileCopy, Manifest};
 use crate::robot::ssh::quote;
-use crate::shell::Mode;
 
 const CORE_REPO: &str = "solo-core";
 
@@ -27,8 +26,6 @@ pub enum CoreCommand {
     Build,
     /// Build solo-core for the robot and copy it to a robot
     Deploy(DeployArgs),
-    /// Leave core mode and return to the main prompt
-    Back,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -54,15 +51,10 @@ pub struct DeployArgs {
     pub dry_run: bool,
 }
 
-pub fn run(command: Option<CoreCommand>, mode: &mut Mode) -> Result<()> {
+pub fn run(command: CoreCommand) -> Result<()> {
     match command {
-        None => {
-            println!("Entering core mode. Type `back` to return, `help` for commands.");
-            *mode = Mode::Core;
-        }
-        Some(CoreCommand::Back) => *mode = Mode::Main,
-        Some(CoreCommand::Status) => status()?,
-        Some(CoreCommand::Build) => {
+        CoreCommand::Status => status()?,
+        CoreCommand::Build => {
             let config = Config::load()?;
             let core = config.require_repo(CORE_REPO)?;
             show_checkout(core);
@@ -73,7 +65,7 @@ pub fn run(command: Option<CoreCommand>, mode: &mut Mode) -> Result<()> {
                 build.target
             );
         }
-        Some(CoreCommand::Deploy(args)) => deploy(&args)?,
+        CoreCommand::Deploy(args) => deploy(&args)?,
     }
     Ok(())
 }
