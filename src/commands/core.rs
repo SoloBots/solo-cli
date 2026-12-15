@@ -37,6 +37,10 @@ installed).
 
 Deploying copies files and does not start or restart the program on the robot.
 
+--player (and --team) give the robot its number: they write the file that the
+[player] table of robot/deploy.toml names, e.g. config/private/player.toml. Without
+them the number on the robot stays as it is.
+
 The password is asked for once. Set SOLO_ROBOT_PASSWORD to skip the prompt in scripts.")]
 pub struct DeployArgs {
     #[command(flatten)]
@@ -49,6 +53,14 @@ pub struct DeployArgs {
     /// Build and show what would be copied, without connecting to the robot
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Player number of this robot (1 to 20), written to the robot's config
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=20))]
+    pub player: Option<u8>,
+
+    /// Team number, written to the robot's config together with --player
+    #[arg(long, requires = "player")]
+    pub team: Option<u8>,
 }
 
 pub fn run(command: CoreCommand) -> Result<()> {
@@ -189,6 +201,17 @@ fn deploy(args: &DeployArgs) -> Result<()> {
             "the build did not make every file listed"
         }
     })?;
+    let mut manifest = manifest;
+    // Keeps the player file on this machine until it is copied.
+    let player_dir = tempfile::tempdir().context("could not create a temporary folder")?;
+    if let Some(player) = args.player {
+        manifest.files.push(player_file(
+            &manifest,
+            player_dir.path(),
+            player,
+            args.team,
+        )?);
+    }
     let program = program_file(&manifest, &build);
 
     if args.dry_run {
@@ -214,6 +237,40 @@ fn deploy(args: &DeployArgs) -> Result<()> {
             .await?;
         }
         Ok(())
+    })
+}
+
+/// The file with the robot's player number, written to `dir` and copied to where the
+/// `[player]` table of robot/deploy.toml says.
+fn player_file(manifest: &Manifest, dir: &Path, player: u8, team: Option<u8>) -> Result<FileCopy> {
+    let target = manifest
+        .player
+        .as_ref()
+        .with_context(|| {
+            format!(
+                "{DEPLOY_PATH} has no [player] table, so this solo-core version cannot \
+                 take a player number"
+            )
+        })?
+        .target
+        .clone();
+    let mut text = String::from("# Written by `solo core deploy`.\n");
+    if let Some(team) = team {
+        text += &format!("team_number = {team}\n");
+    }
+    text += &format!("player_number = {player}\n");
+    let source = dir.join("player.toml");
+    std::fs::write(&source, text).context("could not write the player file")?;
+    let shown = match team {
+        Some(team) => format!("--player {player} --team {team}"),
+        None => format!("--player {player}"),
+    };
+    Ok(FileCopy {
+        source,
+        display_source: format!("({shown})"),
+        target,
+        mode: 0o644,
+        root: false,
     })
 }
 
@@ -312,5 +369,32 @@ mod tests {
         };
         let program = program_file(&manifest, &build).unwrap();
         assert_eq!(program.target, "/home/booster/solo/solo");
+    }
+
+    #[test]
+    fn writes_the_player_number_where_deploy_toml_says() {
+        let repo = tempfile::tempdir().unwrap();
+        let manifest = Manifest::parse(
+            r#"
+            version = 1
+            [player]
+            target = "/home/booster/solo/config/private/player.toml"
+            "#,
+            repo.path(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = player_file(&manifest, dir.path(), 3, Some(4)).unwrap();
+        assert_eq!(file.target, "/home/booster/solo/config/private/player.toml");
+        let text = fs::read_to_string(&file.source).unwrap();
+        assert!(text.contains("player_number = 3\n"), "{text}");
+        assert!(text.contains("team_number = 4\n"), "{text}");
+
+        let text = fs::read_to_string(player_file(&manifest, dir.path(), 1, None).unwrap().source)
+            .unwrap();
+        assert!(!text.contains("team_number"), "{text}");
+
+        let without = Manifest::parse("version = 1", repo.path()).unwrap();
+        assert!(player_file(&without, dir.path(), 3, None).is_err());
     }
 }

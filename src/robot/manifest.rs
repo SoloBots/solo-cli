@@ -29,6 +29,16 @@ struct RawManifest {
     #[serde(default)]
     files: Vec<RawEntry>,
     build: Option<Build>,
+    player: Option<PlayerFile>,
+}
+
+/// Where `solo core deploy --player` writes the robot's player number, the `[player]`
+/// table of `robot/deploy.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlayerFile {
+    /// Absolute path on the robot, e.g. `/home/booster/solo/config/private/player.toml`.
+    pub target: String,
 }
 
 /// How to build solo-core for the robot, the `[build]` table of `robot/deploy.toml`.
@@ -60,6 +70,8 @@ pub struct Manifest {
     pub files: Vec<FileCopy>,
     /// Shell commands run as root after all files are in place.
     pub after: Vec<String>,
+    /// Where the player number goes, if the manifest says (only `robot/deploy.toml`).
+    pub player: Option<PlayerFile>,
 }
 
 /// One file to copy to the robot.
@@ -103,6 +115,13 @@ impl Manifest {
         let repo = repo
             .canonicalize()
             .with_context(|| format!("{} does not exist", repo.display()))?;
+        if let Some(player) = &raw.player {
+            ensure!(
+                player.target.starts_with('/'),
+                "[player] target `{}` must be an absolute path",
+                player.target
+            );
+        }
         let mut files = Vec::new();
         for entry in raw.files {
             expand(&repo, entry, &mut files)?;
@@ -110,6 +129,7 @@ impl Manifest {
         Ok(Self {
             files,
             after: raw.after,
+            player: raw.player,
         })
     }
 
