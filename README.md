@@ -73,6 +73,7 @@ cargo build --release
 solo init                          # check dependencies, clone and register the team repositories
 solo config                        # show where everything lives
 solo robot init -H <robot-ip>      # copy the robot files from solo-core to a robot
+solo core deploy -H <robot-ip>     # build solo-core for the robot and copy it there
 solo ml run <task>                 # train a solo-ml task on the HPC cluster
 solo                               # interactive session
 ```
