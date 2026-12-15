@@ -14,7 +14,7 @@ use clap::{Parser, Subcommand};
 #[derive(Parser, Debug)]
 #[command(
     name = "solo",
-    version,
+    version = env!("SOLO_VERSION"),
     about = "Set up, develop and deploy SoloBots robots",
     long_about = "Set up, develop and deploy SoloBots robots.\n\n\
                   Run a command directly (`solo init`) or start `solo` without \
