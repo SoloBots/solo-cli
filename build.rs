@@ -56,8 +56,9 @@ fn tracked_files() -> Vec<PathBuf> {
             files
                 .split('\0')
                 .filter(|file| !file.is_empty())
+                // Missing files stay in the list: Cargo reruns the script while a
+                // watched path is missing, so restoring the file clears `dirty`.
                 .map(|file| root.join(file))
-                .filter(|path| path.exists())
                 .collect()
         })
         .unwrap_or_default()
