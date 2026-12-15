@@ -3,30 +3,64 @@
 //! - Built on a tag:              `v0.0.5`
 //! - Built after a tag:           `v0.0.5-dev (3 commits after v0.0.5, abc1234)`
 //! - Uncommitted changes:         `-dirty` / `, dirty` is added
-//! - No git or no `v*` tag found: the Cargo.toml version, e.g. `0.1.0`
+//! - Git but no `v*` tag:       the Cargo.toml version and hash, e.g. `0.1.0 (abc1234)`
+//! - No git, or the git repo is not solo-cli's own: the Cargo.toml version, e.g. `0.1.0`
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
-    let version = git_version().unwrap_or_else(|| {
-        let pkg = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
-        match git(&["rev-parse", "--short=7", "HEAD"]) {
-            Some(hash) => format!("{pkg} ({hash})"),
-            None => pkg,
-        }
-    });
+    let pkg = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    let own_repo = in_own_repo();
+    let version = own_repo
+        .then(|| {
+            git_version().or_else(|| {
+                git(&["rev-parse", "--short=7", "HEAD"]).map(|hash| format!("{pkg} ({hash})"))
+            })
+        })
+        .flatten()
+        .unwrap_or(pkg);
     println!("cargo:rustc-env=SOLO_VERSION={version}");
 
     println!("cargo:rerun-if-changed=build.rs");
-    // A new commit, checkout or tag changes the version. Edits to the sources
-    // change the dirty flag.
     for path in ["src", "Cargo.toml", "Cargo.lock"] {
         println!("cargo:rerun-if-changed={path}");
     }
-    for path in git_paths() {
-        println!("cargo:rerun-if-changed={}", path.display());
+    if own_repo {
+        // A new commit, checkout or tag changes the version, and an edit to any
+        // tracked file changes the dirty flag.
+        for path in git_paths().into_iter().chain(tracked_files()) {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
     }
+}
+
+/// Whether git's repository is solo-cli's own, and not one that a source
+/// archive was unpacked into.
+fn in_own_repo() -> bool {
+    let Some(top) = git(&["rev-parse", "--show-toplevel"]) else {
+        return false;
+    };
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    match (Path::new(&top).canonicalize(), manifest_dir.canonicalize()) {
+        (Ok(top), Ok(manifest_dir)) => top == manifest_dir,
+        _ => false,
+    }
+}
+
+/// Every file git tracks in the working tree.
+fn tracked_files() -> Vec<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    git(&["ls-files", "-z"])
+        .map(|files| {
+            files
+                .split('\0')
+                .filter(|file| !file.is_empty())
+                .map(|file| root.join(file))
+                .filter(|path| path.exists())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Describes HEAD relative to the newest `v*` tag, or `None` without git or tags.
