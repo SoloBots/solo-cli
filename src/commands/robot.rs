@@ -95,7 +95,7 @@ fn init(args: &InitArgs) -> Result<()> {
     }
 
     let login = Login::ask(&args.connect, manifest.needs_root())?;
-    runtime()?.block_on(interrupt::cancellable(install(&login, &manifest)))
+    runtime()?.block_on(install(&login, &manifest))
 }
 
 fn check(args: &ConnectArgs) -> Result<()> {
@@ -202,21 +202,34 @@ impl Login {
 }
 
 /// Copies every file of `manifest` to the robot and runs its `after` commands.
+///
+/// Handles Ctrl+C itself, so don't wrap it in [`interrupt::cancellable`]: a cancelled
+/// upload still removes its staging folder from the robot.
 pub(crate) async fn install(login: &Login, manifest: &Manifest) -> Result<()> {
-    let session = login.connect().await?;
+    let session = interrupt::cancellable(login.connect()).await?;
 
     // Upload everything to a private staging folder first, then move files into place
     // with `install`, so a failed upload never leaves half-written files on the robot.
-    let stage = session
-        .exec("mktemp -d /tmp/solo-upload.XXXXXX", None)
-        .await?
-        .check("creating a staging folder on the robot")?
-        .stdout
-        .trim()
-        .to_owned();
+    let stage = interrupt::cancellable(async {
+        Ok(session
+            .exec("mktemp -d /tmp/solo-upload.XXXXXX", None)
+            .await?
+            .check("creating a staging folder on the robot")?
+            .stdout
+            .trim()
+            .to_owned())
+    })
+    .await;
+    let stage = match stage {
+        Ok(stage) => stage,
+        Err(err) => {
+            let _ = session.close().await;
+            return Err(err);
+        }
+    };
 
-    let result = install_staged(&session, login, manifest, &stage).await;
-    // Clean up even when installing failed.
+    let result = interrupt::cancellable(install_staged(&session, login, manifest, &stage)).await;
+    // Clean up even when installing failed or was cancelled.
     let _ = session
         .exec(&format!("rm -rf {}", quote(&stage)), None)
         .await;

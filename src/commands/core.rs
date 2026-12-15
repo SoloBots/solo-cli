@@ -132,12 +132,18 @@ fn add_rust_target(core: &Path, target: &str) -> Result<()> {
     if which::which("rustup").is_err() {
         return Ok(());
     }
+    if interrupt::pressed() {
+        bail!("interrupted");
+    }
     // Run in solo-core, so a toolchain override there is respected.
     let installed = Command::new("rustup")
         .args(["target", "list", "--installed"])
         .current_dir(core)
         .output()
         .context("could not run rustup")?;
+    if interrupt::pressed() {
+        bail!("interrupted");
+    }
     if !installed.status.success() {
         return Ok(());
     }
@@ -157,6 +163,9 @@ fn run_local(dir: &Path, program: &str, args: &[&str]) -> Result<()> {
         .chain(args.iter().copied())
         .collect::<Vec<_>>()
         .join(" ");
+    if interrupt::pressed() {
+        bail!("interrupted");
+    }
     println!("🔨 {shown}");
     // Ctrl+C reaches the child too, since it shares the terminal, so it stops by itself.
     let status = Command::new(program)
@@ -202,13 +211,18 @@ fn deploy(args: &DeployArgs) -> Result<()> {
     }
 
     let login = Login::ask(&args.connect, manifest.needs_root())?;
-    runtime()?.block_on(interrupt::cancellable(async {
+    runtime()?.block_on(async {
+        // `install` handles Ctrl+C itself, so it can clean up on the robot.
         install(&login, &manifest).await?;
         if let Some(program) = program {
-            report_running(&login, program).await;
+            interrupt::cancellable(async {
+                report_running(&login, program).await;
+                Ok(())
+            })
+            .await?;
         }
         Ok(())
-    }))
+    })
 }
 
 /// The copied file that is the (first) robot program, found by its build output path.
@@ -239,6 +253,7 @@ async fn report_running(login: &Login, program: &FileCopy) {
     }
     .await;
 
+    // pgrep exits with 1 when nothing matches and above 1 when it failed.
     match running {
         Ok(output) if output.success() => {
             let pids = output
@@ -252,7 +267,15 @@ async fn report_running(login: &Login, program: &FileCopy) {
                 login.host
             );
         }
-        _ => println!("▶️  Start it on the robot with: cd {folder} && ./{name}"),
+        Ok(output) if output.status == 1 => {
+            println!("▶️  Start it on the robot with: cd {folder} && ./{name}")
+        }
+        Ok(output) => println!(
+            "❔ Could not check whether {name} is running (pgrep exit status {}): {}",
+            output.status,
+            output.stderr.trim()
+        ),
+        Err(err) => println!("❔ Could not check whether {name} is running: {err:#}"),
     }
 }
 
