@@ -16,32 +16,9 @@ const HISTORY_FILE_NAME: &str = "history";
 /// How many lines of history to keep.
 const HISTORY_SIZE: usize = 1000;
 
-/// Which command group the prompt is in. Commands typed in a mode are
-/// prefixed with that group, so `status` in core mode runs `core status`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Mode {
-    #[default]
-    Main,
-    Core,
-}
+const PROMPT: &str = "solo> ";
 
-impl Mode {
-    fn prompt(self) -> &'static str {
-        match self {
-            Mode::Main => "solo> ",
-            Mode::Core => "solo (core)> ",
-        }
-    }
-
-    fn prefix(self) -> Option<&'static str> {
-        match self {
-            Mode::Main => None,
-            Mode::Core => Some("core"),
-        }
-    }
-}
-
-pub fn run(start: Mode) -> Result<()> {
+pub fn run() -> Result<()> {
     println!("Welcome to solo! Type `help` for commands, `exit` or Ctrl+D to leave.");
     let config = EditorConfig::builder()
         .max_history_size(HISTORY_SIZE)?
@@ -58,10 +35,8 @@ pub fn run(start: Mode) -> Result<()> {
     if let Err(err) = interrupt::install() {
         eprintln!("⚠️  could not catch Ctrl+C, it will end the session: {err}");
     }
-    let mut mode = start;
-
     loop {
-        let line = match editor.readline(mode.prompt()) {
+        let line = match editor.readline(PROMPT) {
             Ok(line) => line,
             // Ctrl+C at the prompt drops the line, like in bash.
             Err(ReadlineError::Interrupted) => continue,
@@ -94,16 +69,12 @@ pub fn run(start: Mode) -> Result<()> {
             eprintln!("error: unmatched quote");
             continue;
         };
-        // `exit` should always leave the session, even inside a mode.
-        let in_mode = mode.prefix().filter(|_| !is_exit(&words));
-        let args = std::iter::once("solo")
-            .chain(in_mode)
-            .chain(words.iter().map(String::as_str));
+        let args = std::iter::once("solo").chain(words.iter().map(String::as_str));
 
         match Cli::try_parse_from(args) {
             Ok(Cli {
                 command: Some(command),
-            }) => match commands::run(command, &mut mode) {
+            }) => match commands::run(command) {
                 Ok(Flow::Exit) => break,
                 Ok(Flow::Continue) => {}
                 Err(err) => eprintln!("❌ {err:#}"),

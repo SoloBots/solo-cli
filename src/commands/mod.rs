@@ -11,8 +11,6 @@ pub mod robot;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-use crate::shell::Mode;
-
 #[derive(Parser, Debug)]
 #[command(
     name = "solo",
@@ -33,10 +31,10 @@ pub enum Command {
     Init(init::InitArgs),
     /// Add a `solo` alias for the release build to ~/.bashrc
     Install(install::InstallArgs),
-    /// Work with the solo-core robot software (no subcommand opens a core session)
+    /// Build the solo-core robot software and deploy it to a robot
     Core {
         #[command(subcommand)]
-        command: Option<core::CoreCommand>,
+        command: core::CoreCommand,
     },
     /// Set up and inspect robots over SSH
     Robot {
@@ -68,12 +66,12 @@ pub enum Flow {
     Exit,
 }
 
-/// Runs one command. `mode` is the interactive session mode, which some commands switch.
-pub fn run(command: Command, mode: &mut Mode) -> Result<Flow> {
+/// Runs one command.
+pub fn run(command: Command) -> Result<Flow> {
     match command {
         Command::Init(args) => init::run(&args)?,
         Command::Install(args) => install::run(&args)?,
-        Command::Core { command } => core::run(command, mode)?,
+        Command::Core { command } => core::run(command)?,
         Command::Robot { command } => robot::run(command)?,
         Command::Ml { command } => ml::run(command)?,
         Command::Gc(args) => gc::run(&args)?,
