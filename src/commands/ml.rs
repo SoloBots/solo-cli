@@ -72,14 +72,22 @@ Everything after `--` is appended to the task's command, e.g.
 
 The run gets its own folder <root>/runs/<task>/<date>-<commit>/ on the cluster with a
 copy of your solo-ml checkout (including uncommitted changes, minus .gitignore'd files),
-the rendered job.sbatch and the job's train.log.")]
+the rendered job.sbatch and the job's train.log.
+
+With --local the task runs here instead, in your checkout's task folder with
+`uv run <command>`, and writes its outputs there (nothing is uploaded), e.g.
+  solo ml run --local dinov3-embed")]
 pub struct RunArgs {
     /// Task name (see `solo ml list`)
     pub task: String,
     /// Extra arguments for the task's command
     #[arg(last = true)]
     pub args: Vec<String>,
+    /// Run the task on this machine in the task folder instead of on the cluster
+    #[arg(long, conflicts_with_all = ["time", "partition", "gpus", "sync", "follow"])]
+    pub local: bool,
     /// Show the job script and the files that would be uploaded, without connecting
+    /// (with --local: the command that would run)
     #[arg(long)]
     pub dry_run: bool,
     /// Override the time limit, e.g. 04:00:00
@@ -173,6 +181,7 @@ pub fn run(command: MlCommand) -> Result<()> {
     match command {
         MlCommand::Setup(args) => setup(args),
         MlCommand::List => list(),
+        MlCommand::Run(args) if args.local => run_local(&args),
         MlCommand::Run(args) => submit(&args),
         MlCommand::Check => with_cluster(async |c| check(c).await),
         MlCommand::Status(args) => with_cluster(async |c| status(c, &args).await),
@@ -515,6 +524,84 @@ exit $failed
     Ok(())
 }
 
+/// The task's command with the extra arguments from the command line, shell quoted.
+fn full_command(task: &task::Task, args: &[String]) -> Result<String> {
+    let mut command = task.command.clone();
+    for arg in args {
+        command.push(' ');
+        command.push_str(&shlex::try_quote(arg).context("arguments cannot contain NUL bytes")?);
+    }
+    Ok(command)
+}
+
+/// Program arguments of a local run: the task's command split like a POSIX shell would,
+/// then the extra arguments as they are. `uv` gets them directly, so no shell is needed
+/// (Windows has none by default).
+fn local_argv(task: &task::Task, args: &[String]) -> Result<Vec<String>> {
+    let mut argv = shlex::split(&task.command).with_context(|| {
+        format!(
+            "could not split the command of {} into arguments: {}",
+            task.name, task.command
+        )
+    })?;
+    argv.extend(args.iter().cloned());
+    Ok(argv)
+}
+
+/// Environment of a local run: what the job script would set that makes sense here.
+fn local_env(task: &task::Task, git_sha: &str) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::from([
+        ("SOLO_TASK".to_owned(), task.name.clone()),
+        ("SOLO_RUN_ID".to_owned(), "local".to_owned()),
+        ("SOLO_GIT_SHA".to_owned(), git_sha.to_owned()),
+    ]);
+    env.extend(task.env.clone());
+    env
+}
+
+/// `solo ml run --local`: runs the task's command with `uv run` in the local task folder.
+fn run_local(args: &RunArgs) -> Result<()> {
+    let config = Config::load()?;
+    let repo = ml_repo(&config)?.to_path_buf();
+    let task = task::load(&repo, &args.task)?;
+    let argv = local_argv(&task, &args.args)?;
+    let command = format!("uv run {}", full_command(&task, &args.args)?);
+    let dir = repo.join(&task.dir);
+    let env = local_env(&task, &snapshot::git_sha(&repo)?);
+    for key in env.keys() {
+        task::check_env_name(key).with_context(|| format!("in [env] of {}", task.dir))?;
+    }
+
+    println!("▶️  {} in {}", command, dir.display());
+    if args.dry_run {
+        for (key, value) in &env {
+            println!("   {key}={value}");
+        }
+        return Ok(());
+    }
+    let status = std::process::Command::new("uv")
+        .arg("run")
+        .args(&argv)
+        .current_dir(&dir)
+        .envs(&env)
+        .status()
+        .with_context(|| {
+            format!(
+                "could not start uv in {} (is it installed? https://docs.astral.sh/uv/)",
+                dir.display()
+            )
+        })?;
+    if !status.success() {
+        bail!("{} stopped: {status}", task.name);
+    }
+    println!(
+        "\n✅ {} finished, its outputs are in {}",
+        task.name,
+        dir.display()
+    );
+    Ok(())
+}
+
 fn submit(args: &RunArgs) -> Result<()> {
     let config = Config::load()?;
     let repo = ml_repo(&config)?.to_path_buf();
@@ -552,11 +639,7 @@ fn submit(args: &RunArgs) -> Result<()> {
     let run_dir = runs::run_dir(&root, &task.name, &run_id);
     let uv_cache_dir = hpc.uv_cache_dir();
 
-    let mut command = task.command.clone();
-    for arg in &args.args {
-        command.push(' ');
-        command.push_str(&shlex::try_quote(arg).context("arguments cannot contain NUL bytes")?);
-    }
+    let command = full_command(&task, &args.args)?;
     let mut env = hpc.env.clone();
     for key in env.keys() {
         task::check_env_name(key).context("in [hpc.env] of config.toml")?;
@@ -1125,6 +1208,40 @@ mod tests {
             target.join("1.npz").exists(),
             "a missing result leaves the old one"
         );
+    }
+
+    #[test]
+    fn local_runs_get_the_quoted_command_and_the_task_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let task_dir = dir.path().join("tasks/embed");
+        fs::create_dir_all(&task_dir).unwrap();
+        fs::write(dir.path().join("slurm.sbatch"), "").unwrap();
+        fs::write(
+            dir.path().join(task::DEFAULTS_FILE),
+            "template = \"slurm.sbatch\"\n[slurm]\npartition = \"p\"\n",
+        )
+        .unwrap();
+        fs::write(
+            task_dir.join(task::TASK_FILE),
+            "command = \"python embed.py\"\n[env]\nSOLO_RUN_ID = \"mine\"\nX = \"1\"\n",
+        )
+        .unwrap();
+        let task = task::load(dir.path(), "embed").unwrap();
+
+        let args = ["--dataset".to_owned(), "my frames".to_owned()];
+        assert_eq!(
+            full_command(&task, &args).unwrap(),
+            "python embed.py --dataset 'my frames'"
+        );
+        assert_eq!(
+            local_argv(&task, &args).unwrap(),
+            ["python", "embed.py", "--dataset", "my frames"]
+        );
+        let env = local_env(&task, "abc123");
+        assert_eq!(env["SOLO_TASK"], "embed");
+        assert_eq!(env["SOLO_GIT_SHA"], "abc123");
+        assert_eq!(env["SOLO_RUN_ID"], "mine", "the task's [env] wins");
+        assert_eq!(env["X"], "1");
     }
 
     #[test]

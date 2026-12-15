@@ -124,7 +124,8 @@ fn git_files(repo: &Path, ignored_below: &[String]) -> Result<Vec<String>> {
         .collect()
 }
 
-fn git_sha(repo: &Path) -> Result<String> {
+/// Short commit of the checkout, with `-dirty` if it has uncommitted changes.
+pub fn git_sha(repo: &Path) -> Result<String> {
     let sha = repos::git_output(repo, &["rev-parse", "--short=8", "HEAD"])
         .unwrap_or_else(|_| "nocommit".to_owned());
     let dirty = !repos::git_output(repo, &["status", "--porcelain"])?.is_empty();
