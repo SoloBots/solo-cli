@@ -121,7 +121,7 @@ fn check(args: &ConnectArgs) -> Result<()> {
     Ok(())
 }
 
-fn describe(file: &FileCopy) -> String {
+pub(crate) fn describe(file: &FileCopy) -> String {
     let root = if file.root { "  (root)" } else { "" };
     format!(
         "{} → {}  [{:o}]{root}",
@@ -129,7 +129,7 @@ fn describe(file: &FileCopy) -> String {
     )
 }
 
-fn runtime() -> Result<tokio::runtime::Runtime> {
+pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -137,8 +137,8 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 }
 
 /// Everything needed to log in to a robot, gathered before connecting.
-struct Login {
-    host: String,
+pub(crate) struct Login {
+    pub host: String,
     port: u16,
     user: String,
     auth: Auth,
@@ -147,7 +147,7 @@ struct Login {
 }
 
 impl Login {
-    fn ask(args: &ConnectArgs, needs_root: bool) -> Result<Self> {
+    pub fn ask(args: &ConnectArgs, needs_root: bool) -> Result<Self> {
         let host = match &args.host {
             Some(host) => host.clone(),
             None if ui::is_interactive() => {
@@ -195,19 +195,20 @@ impl Login {
         })
     }
 
-    async fn connect(&self) -> Result<Session> {
+    pub async fn connect(&self) -> Result<Session> {
         println!("🔌 Connecting to {}@{}:{}", self.user, self.host, self.port);
         Session::connect(&self.host, self.port, &self.user, &self.auth).await
     }
 }
 
-async fn install(login: &Login, manifest: &Manifest) -> Result<()> {
+/// Copies every file of `manifest` to the robot and runs its `after` commands.
+pub(crate) async fn install(login: &Login, manifest: &Manifest) -> Result<()> {
     let session = login.connect().await?;
 
     // Upload everything to a private staging folder first, then move files into place
     // with `install`, so a failed upload never leaves half-written files on the robot.
     let stage = session
-        .exec("mktemp -d /tmp/solo-init.XXXXXX", None)
+        .exec("mktemp -d /tmp/solo-upload.XXXXXX", None)
         .await?
         .check("creating a staging folder on the robot")?
         .stdout
