@@ -1085,17 +1085,51 @@ fn model_dir(name: &str) -> Result<PathBuf> {
         .join(name))
 }
 
-/// Writes the policy and its provenance into `dir`, replacing an older promotion.
+/// Refuses `path` if it is a symlink, so promoting never writes outside solo-core.
+fn refuse_symlink(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!(
+                "{} is a symlink, solo ml promote only writes real files in solo-core",
+                path.display()
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Writes the policy and its provenance into `dir`, replacing an older promotion. Both
+/// are staged first, so a failed write leaves the old pair as it was.
 fn write_promoted(dir: &Path, policy: &[u8], provenance: &promote::Provenance) -> Result<()> {
+    if let Some(models) = dir.parent() {
+        refuse_symlink(models)?;
+    }
+    refuse_symlink(dir)?;
+    let targets = [
+        dir.join(promote::POLICY_FILE),
+        dir.join(promote::PROVENANCE_FILE),
+    ];
+    for target in &targets {
+        refuse_symlink(target)?;
+    }
     fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
-    let path = dir.join(promote::POLICY_FILE);
-    fs::write(&path, policy).with_context(|| format!("could not write {}", path.display()))?;
-    let path = dir.join(promote::PROVENANCE_FILE);
-    fs::write(&path, provenance.to_toml()?)
-        .with_context(|| format!("could not write {}", path.display()))?;
+    let contents = [policy.to_vec(), provenance.to_toml()?.into_bytes()];
+    let mut staged = Vec::new();
+    for (target, bytes) in targets.iter().zip(&contents) {
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)
+            .with_context(|| format!("could not create a temporary file in {}", dir.display()))?;
+        tmp.write_all(bytes)
+            .and_then(|()| tmp.as_file().sync_all())
+            .with_context(|| format!("could not write {}", target.display()))?;
+        staged.push((tmp, target));
+    }
+    for (tmp, target) in staged {
+        tmp.persist(target)
+            .with_context(|| format!("could not replace {}", target.display()))?;
+    }
     println!(
         "✅ Promoted to {} (sha256 {})\n   Commit {} and {} in solo-core.",
-        dir.join(promote::POLICY_FILE).display(),
+        targets[0].display(),
         &provenance.sha256[..12],
         promote::POLICY_FILE,
         promote::PROVENANCE_FILE

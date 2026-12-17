@@ -85,29 +85,30 @@ pub fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Picks the run's policy out of the `policy.onnx` files found in its folder (paths
-/// relative to it). Training writes it to `logs/<run id>/`; any other single one is
-/// taken too.
+/// Picks the run's own policy, `logs/<run id>/policy.onnx`, out of the `policy.onnx`
+/// files found in its folder (paths relative to it). Any other one may come from the
+/// solo-ml snapshot the run started from, so the run's details would not describe it.
 pub fn choose_policy<'a>(run_id: &str, found: &'a [String]) -> Result<&'a str> {
-    let found: Vec<&String> = found.iter().filter(|p| !p.trim().is_empty()).collect();
     let own = format!("logs/{run_id}/{POLICY_FILE}");
     if let Some(path) = found.iter().find(|p| p.ends_with(&own)) {
         return Ok(path.as_str());
     }
-    match found.as_slice() {
-        [] => bail!(
-            "the run has no {POLICY_FILE} (yet). If its folder was cleaned, download \
-             policy/{POLICY_FILE} of the run from MLflow and use `solo ml promote --file`."
-        ),
-        [one] => Ok(one.as_str()),
-        many => bail!(
-            "the run has several {POLICY_FILE} files and none in logs/{run_id}/:\n  {}",
-            many.iter()
-                .map(|p| p.as_str())
-                .collect::<Vec<_>>()
-                .join("\n  ")
-        ),
+    let others: Vec<&str> = found
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let hint = format!(
+        "If its folder was cleaned, download policy/{POLICY_FILE} of the run from MLflow and \
+         use `solo ml promote --file`."
+    );
+    if others.is_empty() {
+        bail!("the run has no {own} (yet). {hint}");
     }
+    bail!(
+        "the run has no {own}, only files it did not write itself:\n  {}\n{hint}",
+        others.join("\n  ")
+    )
 }
 
 #[cfg(test)]
@@ -125,12 +126,8 @@ mod tests {
             choose_policy("20261217-120000-abc", &found).unwrap(),
             "./tasks/rl-k1-walk/logs/20261217-120000-abc/policy.onnx"
         );
-        assert_eq!(
-            choose_policy("x", &found[..1]).unwrap(),
-            "./tasks/rl-k1-walk/logs/old/policy.onnx"
-        );
-        let err = choose_policy("x", &found).unwrap_err().to_string();
-        assert!(err.contains("several"), "{err}");
+        let err = choose_policy("x", &found[..1]).unwrap_err().to_string();
+        assert!(err.contains("did not write itself"), "{err}");
         let err = choose_policy("x", &[String::new()])
             .unwrap_err()
             .to_string();
