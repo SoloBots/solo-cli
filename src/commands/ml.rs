@@ -162,7 +162,8 @@ solo-core: the simulator and the robot run that file, never one fetched from MLf
 
 If the run folder was cleaned, download policy/policy.onnx of the run from MLflow and
 promote it with --file, e.g.
-  solo ml promote --file ~/Downloads/policy.onnx --name rl-k1-walk")]
+  solo ml promote --file ~/Downloads/policy.onnx --name rl-k1-walk --run-id 20261217-120000-abc
+Without --run-id, provenance.toml only has the file name and its sha256.")]
 pub struct PromoteArgs {
     #[command(flatten)]
     pub target: TargetArgs,
@@ -172,6 +173,9 @@ pub struct PromoteArgs {
     /// Folder under solo-core/models/ (default: the run's task)
     #[arg(long)]
     pub name: Option<String>,
+    /// With --file: the MLflow run (name or id) the file comes from, kept in provenance.toml
+    #[arg(long, requires = "file")]
+    pub run_id: Option<String>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -1110,7 +1114,12 @@ fn promote_file(args: &PromoteArgs) -> Result<()> {
         || file.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     );
-    let provenance = promote::Provenance::for_file(&source, &bytes, runs::stamp(runs::now()));
+    let mut provenance = promote::Provenance::for_file(&source, &bytes, runs::stamp(runs::now()));
+    if let Some(run_id) = &args.run_id {
+        provenance.run_id = run_id.clone();
+    } else {
+        println!("⚠️  No --run-id: provenance.toml will not say which run this policy comes from.");
+    }
     write_promoted(&dir, &bytes, &provenance)
 }
 
