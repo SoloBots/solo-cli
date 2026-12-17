@@ -19,6 +19,7 @@ ratatui = "0.30.2"
 russh = { version = "0.66.1", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
 rustyline = "18.0.1"
 serde = { version = "1.0.229", features = ["derive"] }
+sha2 = "0.11.3"
 shlex = "2.0.1"
 tar = "0.4.46"
 tempfile = "3.27.0"

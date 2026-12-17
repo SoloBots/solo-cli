@@ -12,7 +12,7 @@ use crate::config::{Config, HpcConfig};
 use crate::interrupt;
 use crate::ml::runs::{self, CleanRules, LOG_FILE, Listing, MARKER_FILE, Marker, Run, SCRIPT_FILE};
 use crate::ml::task::{self, RunSettings};
-use crate::ml::{is_safe_remote_path, snapshot};
+use crate::ml::{is_safe_remote_path, promote, snapshot};
 use crate::repos;
 use crate::robot::ssh::{Auth, HostKeys, Session, quote};
 use crate::ui;
@@ -41,6 +41,8 @@ pub enum MlCommand {
     Pull(PullArgs),
     /// Delete old finished runs from the cluster (never active jobs)
     Clean(CleanArgs),
+    /// Copy a run's policy.onnx into solo-core, for the simulator and the robot
+    Promote(PromoteArgs),
 }
 
 #[derive(Args, Debug, Clone, Default)]
@@ -154,6 +156,30 @@ pub struct PullArgs {
 
 #[derive(Args, Debug, Clone)]
 #[command(after_help = "\
+The policy goes to <solo-core>/models/<name>/policy.onnx with a provenance.toml that
+records the run, its job, the solo-ml commit and the file's sha256. Commit both in
+solo-core: the simulator and the robot run that file, never one fetched from MLflow.
+
+If the run folder was cleaned, download policy/policy.onnx of the run from MLflow and
+promote it with --file, e.g.
+  solo ml promote --file ~/Downloads/policy.onnx --name rl-k1-walk --run-id 20261217-120000-abc
+Without --run-id, provenance.toml only has the file name and its sha256.")]
+pub struct PromoteArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    /// Promote this local policy.onnx instead of one from a run on the cluster
+    #[arg(long, value_name = "FILE", conflicts_with = "run")]
+    pub file: Option<PathBuf>,
+    /// Folder under solo-core/models/ (default: the run's task)
+    #[arg(long)]
+    pub name: Option<String>,
+    /// With --file: the MLflow run (name or id) the file comes from, kept in provenance.toml
+    #[arg(long, requires = "file")]
+    pub run_id: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+#[command(after_help = "\
 A run is removed only if its job is no longer pending or running in Slurm, it started
 longer ago than --older-than, and it is not one of the --keep newest runs of its task.
 Runs whose upload or submission failed count as finished.")]
@@ -190,6 +216,8 @@ pub fn run(command: MlCommand) -> Result<()> {
         MlCommand::Cancel(args) => with_cluster(async |c| cancel(c, &args).await),
         MlCommand::Pull(args) => with_cluster(async |c| pull(c, &args).await),
         MlCommand::Clean(args) => with_cluster(async |c| clean(c, &args).await),
+        MlCommand::Promote(args) if args.file.is_some() => promote_file(&args),
+        MlCommand::Promote(args) => with_cluster(async |c| promote_run(c, &args).await),
     }
 }
 
@@ -1045,6 +1073,120 @@ async fn pull(cluster: &Cluster, args: &PullArgs) -> Result<()> {
     let size = download(cluster, &script, &dest).await?;
     println!("✅ {} downloaded to {}", human_size(size), dest.display());
     Ok(())
+}
+
+/// `<solo-core>/models/<name>/`, after checking the name.
+fn model_dir(name: &str) -> Result<PathBuf> {
+    promote::check_name(name)?;
+    let config = Config::load()?;
+    Ok(config
+        .require_repo("solo-core")?
+        .join(promote::MODELS_DIR)
+        .join(name))
+}
+
+/// Refuses `path` if it is a symlink, so promoting never writes outside solo-core.
+fn refuse_symlink(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!(
+                "{} is a symlink, solo ml promote only writes real files in solo-core",
+                path.display()
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Writes the policy and its provenance into `dir`, replacing an older promotion. Both
+/// are staged first, so a failed write leaves the old pair as it was.
+fn write_promoted(dir: &Path, policy: &[u8], provenance: &promote::Provenance) -> Result<()> {
+    if let Some(models) = dir.parent() {
+        refuse_symlink(models)?;
+    }
+    refuse_symlink(dir)?;
+    let targets = [
+        dir.join(promote::POLICY_FILE),
+        dir.join(promote::PROVENANCE_FILE),
+    ];
+    for target in &targets {
+        refuse_symlink(target)?;
+    }
+    fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
+    let contents = [policy.to_vec(), provenance.to_toml()?.into_bytes()];
+    let mut staged = Vec::new();
+    for (target, bytes) in targets.iter().zip(&contents) {
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)
+            .with_context(|| format!("could not create a temporary file in {}", dir.display()))?;
+        tmp.write_all(bytes)
+            .and_then(|()| tmp.as_file().sync_all())
+            .with_context(|| format!("could not write {}", target.display()))?;
+        staged.push((tmp, target));
+    }
+    for (tmp, target) in staged {
+        tmp.persist(target)
+            .with_context(|| format!("could not replace {}", target.display()))?;
+    }
+    println!(
+        "✅ Promoted to {} (sha256 {})\n   Commit {} and {} in solo-core.",
+        targets[0].display(),
+        &provenance.sha256[..12],
+        promote::POLICY_FILE,
+        promote::PROVENANCE_FILE
+    );
+    Ok(())
+}
+
+fn promote_file(args: &PromoteArgs) -> Result<()> {
+    let file = args.file.as_ref().expect("checked by the caller");
+    let Some(name) = &args.name else {
+        bail!("--file needs --name, the folder under solo-core/models/ (e.g. rl-k1-walk)");
+    };
+    let dir = model_dir(name)?;
+    let bytes = fs::read(file).with_context(|| format!("could not read {}", file.display()))?;
+    let source = file.file_name().map_or_else(
+        || file.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let mut provenance = promote::Provenance::for_file(&source, &bytes, runs::stamp(runs::now()));
+    if let Some(run_id) = &args.run_id {
+        provenance.run_id = run_id.clone();
+    } else {
+        println!("⚠️  No --run-id: provenance.toml will not say which run this policy comes from.");
+    }
+    write_promoted(&dir, &bytes, &provenance)
+}
+
+async fn promote_run(cluster: &Cluster, args: &PromoteArgs) -> Result<()> {
+    let listing = cluster.listing().await?;
+    let run = listing.resolve(args.target.run.as_deref())?;
+    let dir = model_dir(args.name.as_deref().unwrap_or(&run.task))?;
+    if listing.is_active(run) {
+        println!(
+            "⚠️  {} is still running, its policy.onnx may not be the final one.",
+            run.name()
+        );
+    }
+    let run_dir = run.dir(cluster.root());
+    let found = cluster
+        .sh(&format!(
+            "cd {} && find . -name .venv -prune -o -name {} -type f -print",
+            quote(&run_dir),
+            promote::POLICY_FILE
+        ))
+        .await?
+        .check("looking for the policy")?;
+    let lines: Vec<String> = found.stdout.lines().map(str::to_owned).collect();
+    let source = promote::choose_policy(&run.run_id, &lines)?
+        .trim_start_matches("./")
+        .to_owned();
+    println!("⬇️  Downloading {source} of {}", run.name());
+    let staging = tempfile::tempdir().context("could not create a temporary folder")?;
+    let script = format!("cd {} && tar -czf - -- {}", quote(&run_dir), quote(&source));
+    download(cluster, &script, staging.path()).await?;
+    let bytes = fs::read(staging.path().join(&source)).context("the download has no policy")?;
+    let provenance = promote::Provenance::for_run(run, &source, &bytes, runs::stamp(runs::now()));
+    write_promoted(&dir, &bytes, &provenance)
 }
 
 /// Moves `new` to `target`, replacing whatever was at `target`. False if `new` is missing.

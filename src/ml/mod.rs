@@ -2,8 +2,10 @@
 //!
 //! * [`task`] finds `tasks/<name>/task.toml` files and renders their sbatch scripts.
 //! * [`snapshot`] packs the files of a solo-ml checkout that a run needs.
+//! * [`promote`] pins a trained policy in solo-core.
 //! * [`runs`] describes runs on the cluster and decides which ones `solo ml clean` removes.
 
+pub mod promote;
 pub mod runs;
 pub mod snapshot;
 pub mod task;

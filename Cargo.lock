@@ -2702,6 +2702,7 @@ dependencies = [
  "russh",
  "rustyline",
  "serde",
+ "sha2 0.11.3",
  "shlex",
  "tar",
  "tempfile",
