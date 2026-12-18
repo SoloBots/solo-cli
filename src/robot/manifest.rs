@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
 /// Location of the manifest inside the solo-core repository.
-pub const MANIFEST_PATH: &str = "robot/files.toml";
+pub const MANIFEST_PATH: &str = "config/init/init_manifest.toml";
 /// Location of the build and deploy manifest inside the solo-core repository.
 pub const DEPLOY_PATH: &str = "robot/deploy.toml";
 
