@@ -9,7 +9,8 @@ use clap::{Args, Subcommand};
 use crate::config::Config;
 use crate::interrupt;
 use crate::repos;
-use crate::robot::manifest::{FileCopy, MANIFEST_PATH, Manifest};
+use crate::robot::files::FileCopy;
+use crate::robot::init_manifest::{self, InitManifest};
 use crate::robot::ssh::{Auth, Session, quote};
 use crate::ui;
 
@@ -19,7 +20,7 @@ pub const PASSWORD_ENV: &str = "SOLO_ROBOT_PASSWORD";
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum RobotCommand {
-    /// Copy the files listed in solo-core's robot/files.toml to a robot
+    /// Copy the files listed in solo-core's config/init/init_manifest.toml to a robot
     Init(InitArgs),
     /// Check which of those files are present on a robot
     Check(ConnectArgs),
@@ -46,7 +47,8 @@ pub struct ConnectArgs {
 
 #[derive(Args, Debug, Clone)]
 #[command(after_help = "\
-The files to copy are listed in robot/files.toml in your solo-core checkout, so
+The files to copy are listed in config/init/init_manifest.toml in your solo-core
+checkout, so
 they always match the branch you have checked out. Run `solo init` first if
 solo-core is not set up yet.
 
@@ -63,24 +65,26 @@ pub struct InitArgs {
 
 pub fn run(command: RobotCommand) -> Result<()> {
     match command {
-        RobotCommand::Init(args) => init(&args),
+        RobotCommand::Init(args) => init_booster_k1(&args),
         RobotCommand::Check(args) => check(&args),
     }
 }
 
-fn load_manifest() -> Result<Manifest> {
+fn load_manifest() -> Result<InitManifest> {
     let config = Config::load()?;
     let core = config.require_repo(CORE_REPO)?;
     let branch = repos::git_output(core, &["rev-parse", "--abbrev-ref", "HEAD"])
         .unwrap_or_else(|_| "unknown branch".to_owned());
     println!(
-        "📁 Using {MANIFEST_PATH} from {} ({branch})",
+        "📁 Using {} from {} ({branch})",
+        init_manifest::PATH,
         core.display()
     );
-    Manifest::load(core)
+    InitManifest::load(core)
 }
 
-fn init(args: &InitArgs) -> Result<()> {
+/// `solo robot init`: sets up a Booster K1 with the files of the init manifest.
+fn init_booster_k1(args: &InitArgs) -> Result<()> {
     let manifest = load_manifest()?;
 
     if args.dry_run {
@@ -94,8 +98,8 @@ fn init(args: &InitArgs) -> Result<()> {
         return Ok(());
     }
 
-    let login = Login::ask(&args.connect, manifest.needs_root())?;
-    runtime()?.block_on(install(&login, &manifest))
+    let login = Login::ask(&args.connect, needs_root(&manifest.files, &manifest.after))?;
+    runtime()?.block_on(copy_files(&login, &manifest.files, &manifest.after))
 }
 
 fn check(args: &ConnectArgs) -> Result<()> {
@@ -201,11 +205,16 @@ impl Login {
     }
 }
 
-/// Copies every file of `manifest` to the robot and runs its `after` commands.
+/// Whether copying `files` and running `after` needs root on the robot.
+pub(crate) fn needs_root(files: &[FileCopy], after: &[String]) -> bool {
+    !after.is_empty() || files.iter().any(|file| file.root)
+}
+
+/// Copies `files` to the robot, then runs the `after` commands as root.
 ///
 /// Handles Ctrl+C itself, so don't wrap it in [`interrupt::cancellable`]: a cancelled
 /// upload still removes its staging folder from the robot.
-pub(crate) async fn install(login: &Login, manifest: &Manifest) -> Result<()> {
+pub(crate) async fn copy_files(login: &Login, files: &[FileCopy], after: &[String]) -> Result<()> {
     let session = interrupt::cancellable(login.connect()).await?;
 
     // Upload everything to a private staging folder first, then move files into place
@@ -228,7 +237,8 @@ pub(crate) async fn install(login: &Login, manifest: &Manifest) -> Result<()> {
         }
     };
 
-    let result = interrupt::cancellable(install_staged(&session, login, manifest, &stage)).await;
+    let result =
+        interrupt::cancellable(install_staged(&session, login, files, after, &stage)).await;
     // Clean up even when installing failed or was cancelled.
     let _ = session
         .exec(&format!("rm -rf {}", quote(&stage)), None)
@@ -236,25 +246,22 @@ pub(crate) async fn install(login: &Login, manifest: &Manifest) -> Result<()> {
     let _ = session.close().await;
     result?;
 
-    println!(
-        "\n✅ Copied {} file(s) to {}.",
-        manifest.files.len(),
-        login.host
-    );
+    println!("\n✅ Copied {} file(s) to {}.", files.len(), login.host);
     Ok(())
 }
 
 async fn install_staged(
     session: &Session,
     login: &Login,
-    manifest: &Manifest,
+    files: &[FileCopy],
+    after: &[String],
     stage: &str,
 ) -> Result<()> {
-    println!("⬆️  Uploading {} file(s)", manifest.files.len());
+    println!("⬆️  Uploading {} file(s)", files.len());
     let mut user_script = Vec::new();
     let mut root_script = Vec::new();
 
-    for (index, file) in manifest.files.iter().enumerate() {
+    for (index, file) in files.iter().enumerate() {
         let contents = fs::read(&file.source)
             .with_context(|| format!("could not read {}", file.source.display()))?;
         let staged = format!("{stage}/{index}");
@@ -273,7 +280,7 @@ async fn install_staged(
         }
         println!("  {}", describe(file));
     }
-    root_script.extend(manifest.after.iter().cloned());
+    root_script.extend(after.iter().cloned());
 
     if !user_script.is_empty() {
         let script = format!("set -e\n{}", user_script.join("\n"));
@@ -308,7 +315,7 @@ async fn install_staged(
 }
 
 /// Returns the targets that don't exist on the robot.
-async fn find_missing(login: &Login, manifest: &Manifest) -> Result<Vec<String>> {
+async fn find_missing(login: &Login, manifest: &InitManifest) -> Result<Vec<String>> {
     let session = login.connect().await?;
     let script: Vec<String> = manifest
         .files

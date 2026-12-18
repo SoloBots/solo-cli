@@ -9,14 +9,16 @@ use std::process::Command;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
 
-use crate::commands::robot::{ConnectArgs, Login, describe, install, runtime};
+use crate::commands::robot::{ConnectArgs, Login, copy_files, describe, needs_root, runtime};
 use crate::config::Config;
 use crate::interrupt;
 use crate::repos;
-use crate::robot::manifest::{Build, DEPLOY_PATH, FileCopy, Manifest};
+use crate::robot::deploy_manifest::{self, Build, DeployManifest};
+use crate::robot::files::FileCopy;
 use crate::robot::ssh::quote;
 
 const CORE_REPO: &str = "solo-core";
+const DEPLOY_PATH: &str = deploy_manifest::PATH;
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum CoreCommand {
@@ -107,7 +109,7 @@ fn show_checkout(core: &Path) {
 
 /// Builds solo-core for the robot: cargo build, then the extra commands.
 fn build(core: &Path) -> Result<Build> {
-    let build = Manifest::load_build(core, DEPLOY_PATH)?;
+    let build = DeployManifest::load_build(core)?;
     ensure!(
         !build.binaries.is_empty(),
         "{DEPLOY_PATH} lists no binaries to build"
@@ -189,19 +191,16 @@ fn deploy(args: &DeployArgs) -> Result<()> {
     let core = config.require_repo(CORE_REPO)?;
     show_checkout(core);
 
-    let build = if args.no_build {
-        Manifest::load_build(core, DEPLOY_PATH)?
-    } else {
-        build(core)?
-    };
-    let manifest = Manifest::load_from(core, DEPLOY_PATH).with_context(|| {
+    if !args.no_build {
+        build(core)?;
+    }
+    let mut manifest = DeployManifest::load(core).with_context(|| {
         if args.no_build {
             "run `solo core build` first, or deploy without --no-build"
         } else {
             "the build did not make every file listed"
         }
     })?;
-    let mut manifest = manifest;
     // Keeps the player file on this machine until it is copied.
     let player_dir = tempfile::tempdir().context("could not create a temporary folder")?;
     if let Some(player) = args.player {
@@ -212,23 +211,20 @@ fn deploy(args: &DeployArgs) -> Result<()> {
             args.team,
         )?);
     }
-    let program = program_file(&manifest, &build);
+    let program = program_file(&manifest);
 
     if args.dry_run {
         println!("\nWould copy {} file(s):", manifest.files.len());
         for file in &manifest.files {
             println!("  {}", describe(file));
         }
-        for command in &manifest.after {
-            println!("  then run (as root): {command}");
-        }
         return Ok(());
     }
 
-    let login = Login::ask(&args.connect, manifest.needs_root())?;
+    let login = Login::ask(&args.connect, needs_root(&manifest.files, &[]))?;
     runtime()?.block_on(async {
-        // `install` handles Ctrl+C itself, so it can clean up on the robot.
-        install(&login, &manifest).await?;
+        // `copy_files` handles Ctrl+C itself, so it can clean up on the robot.
+        copy_files(&login, &manifest.files, &[]).await?;
         if let Some(program) = program {
             interrupt::cancellable(async {
                 report_running(&login, program).await;
@@ -242,7 +238,12 @@ fn deploy(args: &DeployArgs) -> Result<()> {
 
 /// The file with the robot's player number, written to `dir` and copied to where the
 /// `[player]` table of robot/deploy.toml says.
-fn player_file(manifest: &Manifest, dir: &Path, player: u8, team: Option<u8>) -> Result<FileCopy> {
+fn player_file(
+    manifest: &DeployManifest,
+    dir: &Path,
+    player: u8,
+    team: Option<u8>,
+) -> Result<FileCopy> {
     let target = manifest
         .player
         .as_ref()
@@ -275,7 +276,8 @@ fn player_file(manifest: &Manifest, dir: &Path, player: u8, team: Option<u8>) ->
 }
 
 /// The copied file that is the (first) robot program, found by its build output path.
-fn program_file<'a>(manifest: &'a Manifest, build: &Build) -> Option<&'a FileCopy> {
+fn program_file(manifest: &DeployManifest) -> Option<&FileCopy> {
+    let build = &manifest.build;
     let built = |file: &FileCopy| {
         build.binaries.iter().any(|binary| {
             file.display_source
@@ -343,7 +345,7 @@ mod tests {
         fs::write(release.join("solo"), "elf").unwrap();
         fs::create_dir_all(repo.path().join("behavior")).unwrap();
         fs::write(repo.path().join("behavior/behavior.ybc"), "ybc").unwrap();
-        let manifest = Manifest::parse(
+        let manifest = DeployManifest::parse(
             r#"
             version = 1
             [build]
@@ -362,21 +364,19 @@ mod tests {
             repo.path(),
         )
         .unwrap();
-        let build = Build {
-            target: "aarch64-unknown-linux-musl".into(),
-            binaries: vec!["solo".into()],
-            commands: vec![],
-        };
-        let program = program_file(&manifest, &build).unwrap();
+        let program = program_file(&manifest).unwrap();
         assert_eq!(program.target, "/home/booster/solo/solo");
     }
 
     #[test]
     fn writes_the_player_number_where_deploy_toml_says() {
         let repo = tempfile::tempdir().unwrap();
-        let manifest = Manifest::parse(
+        let manifest = DeployManifest::parse(
             r#"
             version = 1
+            [build]
+            target = "aarch64-unknown-linux-musl"
+            binaries = ["solo"]
             [player]
             target = "/home/booster/solo/config/private/player.toml"
             "#,
@@ -394,7 +394,11 @@ mod tests {
             .unwrap();
         assert!(!text.contains("team_number"), "{text}");
 
-        let without = Manifest::parse("version = 1", repo.path()).unwrap();
+        let without = DeployManifest::parse(
+            "version = 1\n[build]\ntarget = \"x\"\nbinaries = []",
+            repo.path(),
+        )
+        .unwrap();
         assert!(player_file(&without, dir.path(), 3, None).is_err());
     }
 }
