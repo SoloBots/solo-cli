@@ -65,7 +65,7 @@ pub struct InitArgs {
 
 pub fn run(command: RobotCommand) -> Result<()> {
     match command {
-        RobotCommand::Init(args) => init(&args),
+        RobotCommand::Init(args) => init_booster_k1(&args),
         RobotCommand::Check(args) => check(&args),
     }
 }
@@ -83,7 +83,8 @@ fn load_manifest() -> Result<InitManifest> {
     InitManifest::load(core)
 }
 
-fn init(args: &InitArgs) -> Result<()> {
+/// `solo robot init`: sets up a Booster K1 with the files of the init manifest.
+fn init_booster_k1(args: &InitArgs) -> Result<()> {
     let manifest = load_manifest()?;
 
     if args.dry_run {
@@ -98,7 +99,7 @@ fn init(args: &InitArgs) -> Result<()> {
     }
 
     let login = Login::ask(&args.connect, needs_root(&manifest.files, &manifest.after))?;
-    runtime()?.block_on(install(&login, &manifest.files, &manifest.after))
+    runtime()?.block_on(copy_files(&login, &manifest.files, &manifest.after))
 }
 
 fn check(args: &ConnectArgs) -> Result<()> {
@@ -213,7 +214,7 @@ pub(crate) fn needs_root(files: &[FileCopy], after: &[String]) -> bool {
 ///
 /// Handles Ctrl+C itself, so don't wrap it in [`interrupt::cancellable`]: a cancelled
 /// upload still removes its staging folder from the robot.
-pub(crate) async fn install(login: &Login, files: &[FileCopy], after: &[String]) -> Result<()> {
+pub(crate) async fn copy_files(login: &Login, files: &[FileCopy], after: &[String]) -> Result<()> {
     let session = interrupt::cancellable(login.connect()).await?;
 
     // Upload everything to a private staging folder first, then move files into place

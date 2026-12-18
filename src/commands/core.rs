@@ -9,7 +9,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
 
-use crate::commands::robot::{ConnectArgs, Login, describe, install, needs_root, runtime};
+use crate::commands::robot::{ConnectArgs, Login, copy_files, describe, needs_root, runtime};
 use crate::config::Config;
 use crate::interrupt;
 use crate::repos;
@@ -223,8 +223,8 @@ fn deploy(args: &DeployArgs) -> Result<()> {
 
     let login = Login::ask(&args.connect, needs_root(&manifest.files, &[]))?;
     runtime()?.block_on(async {
-        // `install` handles Ctrl+C itself, so it can clean up on the robot.
-        install(&login, &manifest.files, &[]).await?;
+        // `copy_files` handles Ctrl+C itself, so it can clean up on the robot.
+        copy_files(&login, &manifest.files, &[]).await?;
         if let Some(program) = program {
             interrupt::cancellable(async {
                 report_running(&login, program).await;
