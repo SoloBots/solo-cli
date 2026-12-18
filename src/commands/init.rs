@@ -9,7 +9,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use dialoguer::Select;
 
@@ -104,13 +104,13 @@ pub fn run(args: &InitArgs) -> Result<()> {
     }
     let skip: Vec<&str> = args.repos.iter().map(|arg| arg.repo.name).collect();
 
+    let protocol = if args.https {
+        Protocol::Https
+    } else {
+        Protocol::Ssh
+    };
     match plan(args, &config, interactive)? {
         Plan::Clone(workspace) => {
-            let protocol = if args.https {
-                Protocol::Https
-            } else {
-                Protocol::Ssh
-            };
             match setup_workspace(&mut config, &workspace, protocol, &skip) {
                 Ok(failed) => failures = failed,
                 Err(err) => {
@@ -120,7 +120,13 @@ pub fn run(args: &InitArgs) -> Result<()> {
                 }
             }
         }
-        Plan::RegisterExisting => prompt_for_existing(&mut config),
+        Plan::RegisterExisting => match prompt_for_existing(&mut config, protocol) {
+            Ok(failed) => failures = failed,
+            Err(err) => {
+                config.save_changes(&original)?;
+                return Err(err);
+            }
+        },
         Plan::Nothing => {}
     }
 
@@ -272,21 +278,141 @@ fn setup_workspace(
     Ok(failures)
 }
 
-/// Asks for the location of each repository the user cloned by hand.
-fn prompt_for_existing(config: &mut Config) {
-    println!("Enter the folder of each repository. Leave empty to skip or keep the current one.");
+/// Asks, for each repository, where the user cloned it by hand. A folder is chosen with
+/// the folder picker (or typed). A repository that isn't cloned yet can be cloned into
+/// a chosen folder instead.
+fn prompt_for_existing(config: &mut Config, protocol: Protocol) -> Result<Vec<&'static str>> {
+    let mut failures = Vec::new();
     for repo in repos::REPOS {
-        let prompt = match config.repo_path(repo.name) {
-            Some(current) => format!("{} (currently {})", repo.name, current.display()),
-            None => format!("{} ({})", repo.name, repo.description),
-        };
-        while let Some(answer) = ui::input(&prompt) {
-            match register(config, repo, Path::new(&answer)) {
+        let current = config
+            .repo_path(repo.name)
+            .filter(|path| repos::is_git_repo(path))
+            .map(Path::to_path_buf);
+        match &current {
+            Some(path) => println!("\n📁 {} is at {}", repo.name, path.display()),
+            None => println!("\n📁 {} ({}) is not set up", repo.name, repo.description),
+        }
+
+        loop {
+            let mut choices = Vec::new();
+            if current.is_some() {
+                choices.push(Choice::Keep);
+            }
+            choices.extend([Choice::Pick, Choice::Type]);
+            if current.is_none() {
+                choices.extend([Choice::Clone, Choice::Skip]);
+            }
+            let labels: Vec<&str> = choices.iter().map(|choice| choice.label()).collect();
+            let picked = Select::new()
+                .with_prompt(repo.name)
+                .items(&labels)
+                .default(0)
+                .interact_opt()
+                .context("prompt failed")?;
+            let Some(choice) = picked.map(|index| choices[index]) else {
+                break;
+            };
+
+            let result = match choice {
+                Choice::Keep | Choice::Skip => break,
+                Choice::Pick => {
+                    let title = format!(
+                        "Choose your {} clone: open its folder, then press Space",
+                        repo.name
+                    );
+                    match pick_folder(config, current.as_deref(), &title)? {
+                        Some(dir) => register(config, repo, &dir),
+                        None => continue,
+                    }
+                }
+                Choice::Type => match ui::input(&format!("Folder of {}", repo.name)) {
+                    Some(answer) => register(config, repo, Path::new(&answer)),
+                    None => continue,
+                },
+                Choice::Clone => {
+                    let title = format!(
+                        "Choose the folder to clone {} into (it goes into {}/)",
+                        repo.name, repo.name
+                    );
+                    match pick_folder(config, None, &title)? {
+                        Some(dir) => match clone_one(config, repo, &dir, protocol) {
+                            Ok(()) => Ok(()),
+                            Err(err) => {
+                                eprintln!("  ❌ {err:#}");
+                                failures.push(repo.name);
+                                break;
+                            }
+                        },
+                        None => continue,
+                    }
+                }
+            };
+            match result {
                 Ok(()) => break,
                 Err(err) => eprintln!("  ❌ {err:#}"),
             }
         }
     }
+    Ok(failures)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Choice {
+    Keep,
+    Pick,
+    Type,
+    Clone,
+    Skip,
+}
+
+impl Choice {
+    fn label(self) -> &'static str {
+        match self {
+            Choice::Keep => "Keep it",
+            Choice::Pick => "Choose its folder",
+            Choice::Type => "Type its path",
+            Choice::Clone => "Clone it into a folder",
+            Choice::Skip => "Skip",
+        }
+    }
+}
+
+/// Shows the folder picker. It starts next to `near` (e.g. the current clone), else in
+/// the workspace, else next to another registered repository, else here.
+fn pick_folder(config: &Config, near: Option<&Path>, title: &str) -> Result<Option<PathBuf>> {
+    let start = near
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .or_else(|| config.workspace.clone())
+        .or_else(|| {
+            repos::REPOS
+                .iter()
+                .filter_map(|repo| config.repo_path(repo.name))
+                .find_map(|path| path.parent().map(Path::to_path_buf))
+        })
+        .filter(|dir| dir.is_dir())
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    FolderPicker::new(title, &start)
+        .run()
+        .context("folder picker failed")
+}
+
+/// Clones `repo` into `dir/<name>` and registers it.
+fn clone_one(config: &mut Config, repo: &Repo, dir: &Path, protocol: Protocol) -> Result<()> {
+    let target = repos::resolve_path(dir)?.join(repo.name);
+    if repos::is_git_repo(&target) {
+        println!("  ✅ {} already cloned", repo.name);
+    } else {
+        ensure!(
+            !target.exists(),
+            "{} exists but is not a git repository",
+            target.display()
+        );
+        println!("  📥 Cloning {} into {}", repo.name, target.display());
+        repos::clone(&repo.clone_url(protocol), &target)?;
+    }
+    register(config, repo, &target)
 }
 
 /// Validates that `path` is a clone of `repo` and saves it in the config.
