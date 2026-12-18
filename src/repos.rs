@@ -24,7 +24,6 @@ pub const REPOS: &[Repo] = &[
     Repo::solobots("solo-docs", "Team documentation"),
     Repo::solobots("solo-core", "Monolithic robot control software"),
     Repo::solobots("solo-ml", "Training tasks that run on the HPC cluster"),
-    Repo::solobots("Network-Manager", "Robot network configuration"),
     Repo {
         owner: "RoboCup-HumanoidSoccerLeague",
         name: "GameController",
@@ -184,7 +183,7 @@ mod tests {
 
     #[test]
     fn find_ignores_case() {
-        assert_eq!(find("network-manager").unwrap().name, "Network-Manager");
+        assert_eq!(find("Solo-Core").unwrap().name, "solo-core");
         assert!(find("not-a-repo").is_none());
     }
 
