@@ -995,9 +995,9 @@ async fn queue(cluster: &Cluster, partition: &str) -> Result<()> {
     let mut state = Partition::parse(partition, &date, &sinfo, &squeue)?;
     print!("{}", job_rows(&state));
 
-    // Something is in use, but not by the partition's own jobs: look who else is there.
+    // Jobs from outside the partition only matter if they are what it has to wait for.
     let nodes = state.shared_nodes();
-    if !nodes.is_empty() && nodes.iter().all(|node| is_safe_name(node)) {
+    if state.free() == 0 && !nodes.is_empty() && nodes.iter().all(|node| is_safe_name(node)) {
         squeue += &shown(cluster, &queue::squeue_nodes_command(&nodes)).await?;
         state = Partition::parse(partition, &date, &sinfo, &squeue)?;
         print!("{}", foreign_rows(&state));
@@ -1102,8 +1102,7 @@ fn queue_verdict(state: &Partition) -> String {
                 unit.name()
             ));
             let own = state.running().any(|job| job.partition == *partition);
-            let shared = state.foreign().next().is_some() || state.unexplained() > 0;
-            if !own && shared {
+            if !own && state.unexplained() > 0 {
                 lines.push(format!(
                     "   No {partition} job is running. The rest is used by jobs from outside \
                      {partition} on the same nodes."
