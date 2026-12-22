@@ -4,6 +4,8 @@
 //! limit and when Slurm plans to start the waiting ones. [`Partition::forecast`] combines
 //! both. All times are the cluster's local time, as Slurm prints them.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Context, Result, bail};
 
 use super::runs::{parse_stamp, stamp};
@@ -21,8 +23,9 @@ const NODE_FIELDS: [(&str, usize); 8] = [
 ];
 
 /// Fields and widths for `squeue -O`.
-const JOB_FIELDS: [(&str, usize); 14] = [
+const JOB_FIELDS: [(&str, usize); 15] = [
     ("JobArrayID", 24),
+    ("Partition", 40),
     ("UserName", 32),
     ("State", 14),
     ("StartTime", 22),
@@ -55,6 +58,15 @@ pub fn sinfo_command(partition: &str) -> String {
 pub fn squeue_command(partition: &str) -> String {
     format!(
         "SLURM_TIME_FORMAT=standard squeue -h -r -p {partition} -O {}",
+        format_arg(&JOB_FIELDS)
+    )
+}
+
+/// Lists the jobs on `nodes` from every partition. The names must be safe.
+pub fn squeue_nodes_command(nodes: &[&str]) -> String {
+    format!(
+        "SLURM_TIME_FORMAT=standard squeue -h -r -w {} -O {}",
+        nodes.join(","),
         format_arg(&JOB_FIELDS)
     )
 }
@@ -232,6 +244,7 @@ impl Node {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
     pub id: String,
+    pub partition: String,
     pub user: String,
     pub state: String,
     /// For waiting jobs: when Slurm plans to start it, if it has a plan.
@@ -287,6 +300,7 @@ struct Planned {
 
 #[derive(Debug)]
 pub struct Partition {
+    pub name: String,
     pub now: i64,
     pub unit: Unit,
     pub nodes: Vec<Node>,
@@ -298,7 +312,9 @@ pub struct Partition {
 
 impl Partition {
     /// Reads the output of [`DATE_COMMAND`], [`sinfo_command`] and [`squeue_command`].
-    pub fn parse(date: &str, sinfo: &str, squeue: &str) -> Result<Self> {
+    /// `squeue` may be followed by the output of [`squeue_nodes_command`], which adds the
+    /// jobs of other partitions that run on the same nodes.
+    pub fn parse(name: &str, date: &str, sinfo: &str, squeue: &str) -> Result<Self> {
         let now =
             parse_time(date).with_context(|| format!("unexpected date output: {}", date.trim()))?;
         let lines = |text: &str| -> Vec<String> {
@@ -315,6 +331,8 @@ impl Partition {
             .iter()
             .map(|line| parse_job(line))
             .collect::<Result<Vec<_>>>()?;
+        let mut seen = BTreeSet::new();
+        jobs.retain(|job| seen.insert(job.id.clone()));
         jobs.sort_by_key(|job| {
             let time = if job.pending() { job.start } else { job.end };
             (job.pending(), time.unwrap_or(i64::MAX))
@@ -325,6 +343,7 @@ impl Partition {
             Unit::Cpu
         };
         let mut partition = Self {
+            name: name.to_owned(),
             now,
             unit,
             nodes,
@@ -350,6 +369,37 @@ impl Partition {
 
     pub fn waiting(&self) -> impl Iterator<Item = &Job> {
         self.jobs.iter().filter(|job| job.pending())
+    }
+
+    /// Running jobs of other partitions on this partition's nodes.
+    pub fn foreign(&self) -> impl Iterator<Item = &Job> {
+        self.running().filter(|job| job.partition != self.name)
+    }
+
+    /// GPUs (or CPUs) in use on nodes that accept jobs, but not by any job listed so far.
+    pub fn unexplained(&self) -> u32 {
+        self.unexplained_in(self.unit)
+    }
+
+    /// Nodes that other partitions' jobs seem to use too.
+    pub fn shared_nodes(&self) -> Vec<&str> {
+        if self.unexplained_in(Unit::Gpu) + self.unexplained_in(Unit::Cpu) == 0 {
+            return Vec::new();
+        }
+        self.nodes.iter().map(|node| node.name.as_str()).collect()
+    }
+
+    fn unexplained_in(&self, unit: Unit) -> u32 {
+        let usable = self.nodes.iter().filter(|node| node.usable());
+        usable
+            .map(|node| {
+                let on_node = self.running().filter(|job| job.nodes.contains(&node.name));
+                let explained: u32 = on_node
+                    .map(|job| job.amount(unit).div_ceil(job.nodes.len() as u32))
+                    .sum();
+                node.used(unit).saturating_sub(explained)
+            })
+            .sum()
     }
 
     /// Waiting jobs that compete for room but that Slurm has not planned yet.
@@ -467,9 +517,10 @@ impl Partition {
             })
     }
 
-    /// When every job in the queue is done, if all of them have an end.
+    /// When every job of this partition is done, if all of them have an end.
     pub fn all_done(&self) -> Option<i64> {
-        let running = self.running().map(|job| self.end_of(job));
+        let own = self.running().filter(|job| job.partition == self.name);
+        let running = own.map(|job| self.end_of(job));
         let planned = self.planned.iter().map(|job| job.end);
         running
             .chain(planned)
@@ -511,6 +562,7 @@ fn parse_node(line: &str) -> Result<Node> {
 fn parse_job(line: &str) -> Result<Job> {
     let [
         id,
+        partition,
         user,
         state,
         start,
@@ -545,6 +597,7 @@ fn parse_job(line: &str) -> Result<Job> {
         cpus: count(&cpus),
         nodes: expand_hosts(&node_list),
         id,
+        partition,
         user,
         state,
         reason,
@@ -593,6 +646,7 @@ mod tests {
             &JOB_FIELDS,
             [
                 id,
+                "robocup",
                 "me",
                 state,
                 &time(start),
@@ -615,7 +669,7 @@ mod tests {
     }
 
     fn parse(sinfo: &str, squeue: &str) -> Partition {
-        Partition::parse(NOW, sinfo, squeue).unwrap()
+        Partition::parse("robocup", NOW, sinfo, squeue).unwrap()
     }
 
     #[test]
@@ -732,6 +786,32 @@ mod tests {
     }
 
     #[test]
+    fn jobs_of_other_partitions_explain_used_gpus() {
+        let sinfo = node("g1", "mixed", "2/6/0/8", 2);
+        let own = job("1", "RUNNING", "12:00", "16:00", "gres/gpu:1");
+        let other =
+            job("2", "RUNNING", "12:00", "14:00", "gres/gpu:1").replace("robocup", "short  ");
+        let p = parse(&sinfo, &own);
+        assert_eq!((p.unexplained(), p.shared_nodes()), (1, vec!["g1"]));
+
+        // `squeue -w` lists the partition's own job again.
+        let p = parse(&sinfo, &(own.clone() + &own + &other));
+        assert_eq!((p.unexplained(), p.running().count()), (0, 2));
+        assert_eq!(
+            p.foreign().map(|j| j.id.as_str()).collect::<Vec<_>>(),
+            ["2"]
+        );
+        assert_eq!(p.all_done(), Some(at("16:00")), "only its own jobs");
+        assert_eq!(
+            p.forecast(),
+            Forecast::At {
+                time: at("14:00"),
+                until: None
+            }
+        );
+    }
+
+    #[test]
     fn jobs_on_draining_nodes_do_not_release_usable_gpus() {
         let sinfo = node("g1", "mixed", "2/6/0/8", 2) + &node("g2", "draining", "1/7/0/8", 2);
         let squeue = job("1", "RUNNING", "12:00", "14:00", "gres/gpu:2").replace("g1 ", "g2 ");
@@ -744,7 +824,7 @@ mod tests {
         // and the CPUs that are released at 14:00 don't help.
         let sinfo = node("g1", "allocated", "8/0/0/8", 0) + &node("g2", "allocated", "8/0/0/8", 2);
         let cpus = |line: String, node: &str, n: &str| {
-            let at = JOB_FIELDS.iter().take(8).map(|(_, w)| w).sum::<usize>();
+            let at = JOB_FIELDS.iter().take(9).map(|(_, w)| w).sum::<usize>();
             let line = line.replace("g1 ", &format!("{node} "));
             format!("{}{n}{}", &line[..at], &line[at + 1..])
         };
@@ -814,7 +894,7 @@ mod tests {
     #[test]
     fn waiting_jobs_without_a_plan_are_counted_unless_held() {
         let waiting = job("4", "PENDING", "", "", "gres/gpu:1");
-        let held = waiting.replace("None", "JobHeldUser");
+        let held = waiting.replace("None", "JobHeldUser").replacen('4', "5", 1);
         let p = parse(
             &node("g1", "idle", "0/8/0/8", 0),
             &(waiting.clone() + &held),
@@ -825,8 +905,8 @@ mod tests {
 
     #[test]
     fn unexpected_output_is_an_error() {
-        assert!(Partition::parse("", "", "").is_err());
-        assert!(Partition::parse(NOW, "what\n", "").is_err());
-        assert!(Partition::parse(NOW, "", "what\n").is_err());
+        assert!(Partition::parse("p", "", "", "").is_err());
+        assert!(Partition::parse("p", NOW, "what\n", "").is_err());
+        assert!(Partition::parse("p", NOW, "", "what\n").is_err());
     }
 }

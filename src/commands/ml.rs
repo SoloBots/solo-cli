@@ -970,7 +970,7 @@ async fn status(cluster: &Cluster, args: &StatusArgs) -> Result<()> {
 
 /// Shows `command`, runs it on the cluster and returns its output.
 async fn shown(cluster: &Cluster, command: &str) -> Result<String> {
-    println!("$ {command}");
+    println!("\n$ {command}");
     // The program, after any `NAME=value` in front of it.
     let what = command.split(' ').find(|word| !word.contains('='));
     let what = what.unwrap_or(command);
@@ -978,61 +978,113 @@ async fn shown(cluster: &Cluster, command: &str) -> Result<String> {
 }
 
 async fn queue(cluster: &Cluster, partition: &str) -> Result<()> {
-    let date = shown(cluster, queue::DATE_COMMAND).await?;
+    // The clock only turns end times into "in 2h", so this command isn't shown.
+    let date = cluster.sh(queue::DATE_COMMAND).await?.check("date")?.stdout;
+
+    // What each command found goes right below it.
     let sinfo = shown(cluster, &queue::sinfo_command(partition)).await?;
     if sinfo.trim().is_empty() {
         bail!("the cluster has no partition `{partition}` (or you may not use it)");
     }
-    let squeue = shown(cluster, &queue::squeue_command(partition)).await?;
-    let state = Partition::parse(&date, &sinfo, &squeue)?;
-    print!("\n{}", queue_report(partition, &state));
+    print!(
+        "{}",
+        node_rows(&Partition::parse(partition, &date, &sinfo, "")?)
+    );
+
+    let mut squeue = shown(cluster, &queue::squeue_command(partition)).await?;
+    let mut state = Partition::parse(partition, &date, &sinfo, &squeue)?;
+    print!("{}", job_rows(&state));
+
+    // Something is in use, but not by the partition's own jobs: look who else is there.
+    let nodes = state.shared_nodes();
+    if !nodes.is_empty() && nodes.iter().all(|node| is_safe_name(node)) {
+        squeue += &shown(cluster, &queue::squeue_nodes_command(&nodes)).await?;
+        state = Partition::parse(partition, &date, &sinfo, &squeue)?;
+        print!("{}", foreign_rows(&state));
+    }
+    print!("\n{}", queue_verdict(&state));
     Ok(())
 }
 
-/// What `solo ml queue` prints below the commands.
-fn queue_report(partition: &str, state: &Partition) -> String {
+/// Joins lines, each ended by a newline.
+fn text(lines: Vec<String>) -> String {
+    lines.iter().map(|line| format!("{line}\n")).collect()
+}
+
+fn node_rows(state: &Partition) -> String {
     let unit = state.unit;
-    let time = |t: i64| queue::show_time(state.now, t);
-    let mut lines = vec!["Nodes:".to_owned()];
-    for node in &state.nodes {
-        lines.push(format!(
-            "  {}  {}  {}/{} {}s in use",
+    let rows = state.nodes.iter().map(|node| {
+        format!(
+            "  node {} ({}): {} of {} {}s in use",
             node.name,
             node.state,
             node.used(unit),
             node.total(unit),
             unit.name()
+        )
+    });
+    text(rows.collect())
+}
+
+fn job_row(state: &Partition, job: &Job) -> String {
+    let unit = state.unit;
+    let time = |t: i64| queue::show_time(state.now, t);
+    let when = match (job.pending(), job.start, job.end) {
+        (true, Some(start), _) => format!("waiting, planned to start {}", time(start)),
+        (true, None, _) => format!("waiting, no planned start ({})", job.reason),
+        (false, _, Some(end)) => format!("running until {} at the latest", time(end)),
+        (false, _, None) => "running, no time limit".to_owned(),
+    };
+    format!(
+        "  job {}  {}  {} {}  {when}",
+        job.id,
+        job.user,
+        job.amount(unit),
+        unit.name()
+    )
+}
+
+/// The partition's own jobs.
+fn job_rows(state: &Partition) -> String {
+    let mut lines: Vec<String> = state.running().map(|job| job_row(state, job)).collect();
+    lines.extend(
+        state
+            .waiting()
+            .take(WAITING_SHOWN)
+            .map(|job| job_row(state, job)),
+    );
+    let waiting = state.waiting().count();
+    if waiting > WAITING_SHOWN {
+        lines.push(format!("  … {} more waiting", waiting - WAITING_SHOWN));
+    }
+    if lines.is_empty() {
+        lines.push(format!("  no jobs in {}", state.name));
+    }
+    text(lines)
+}
+
+/// Jobs of other partitions on the same nodes.
+fn foreign_rows(state: &Partition) -> String {
+    let mut lines: Vec<String> = state
+        .foreign()
+        .map(|job| format!("{}  (partition {})", job_row(state, job), job.partition))
+        .collect();
+    if state.unexplained() > 0 {
+        lines.push(format!(
+            "  {} {}(s) used by jobs that Slurm does not show you",
+            state.unexplained(),
+            state.unit.name()
         ));
     }
+    text(lines)
+}
 
-    let row = |job: &Job, when: String| {
-        let amount = format!("{} {}", job.amount(unit), unit.name());
-        format!("  {:>10}  {:12}  {amount:>6}  {when}", job.id, job.user)
-    };
-    if state.running().next().is_some() {
-        lines.push("Running:".to_owned());
-        lines.extend(state.running().map(|job| {
-            let when = job.end.map_or("no time limit".to_owned(), |end| {
-                format!("until {} at the latest", time(end))
-            });
-            row(job, when)
-        }));
-    }
-    let waiting = state.waiting().count();
-    if waiting > 0 {
-        lines.push("Waiting:".to_owned());
-        lines.extend(state.waiting().take(WAITING_SHOWN).map(|job| {
-            let when = match job.start {
-                Some(start) => format!("planned to start {}", time(start)),
-                None => format!("no planned start ({})", job.reason),
-            };
-            row(job, when)
-        }));
-        if waiting > WAITING_SHOWN {
-            lines.push(format!("  … {} more", waiting - WAITING_SHOWN));
-        }
-    }
-    lines.push(String::new());
+/// The answer below the commands.
+fn queue_verdict(state: &Partition) -> String {
+    let partition = &state.name;
+    let unit = state.unit;
+    let time = |t: i64| queue::show_time(state.now, t);
+    let mut lines = Vec::new();
 
     let gap = |until: Option<i64>| {
         until.map(|t| {
@@ -1049,6 +1101,14 @@ fn queue_report(partition: &str, state: &Partition) -> String {
                 "✅ {partition} is free: {free} of {total} {}s available now",
                 unit.name()
             ));
+            let own = state.running().any(|job| job.partition == *partition);
+            let shared = state.foreign().next().is_some() || state.unexplained() > 0;
+            if !own && shared {
+                lines.push(format!(
+                    "   No {partition} job is running. The rest is used by jobs from outside \
+                     {partition} on the same nodes."
+                ));
+            }
             lines.extend(gap(until));
         }
         Forecast::At { time: at, until } => {
@@ -1069,7 +1129,7 @@ fn queue_report(partition: &str, state: &Partition) -> String {
             lines.extend(gap(until));
             if let Some(done) = state.all_done().filter(|done| *done > at) {
                 lines.push(format!(
-                    "   All jobs in the queue are done by about {}.",
+                    "   All {partition} jobs are done by about {}.",
                     time(done)
                 ));
             }
@@ -1087,8 +1147,7 @@ fn queue_report(partition: &str, state: &Partition) -> String {
             "   ⚠️  {unplanned} waiting job(s) have no planned start yet and may go first."
         ));
     }
-    lines.push(String::new());
-    lines.join("\n")
+    text(lines)
 }
 
 async fn logs(cluster: &Cluster, args: &LogsArgs) -> Result<()> {
