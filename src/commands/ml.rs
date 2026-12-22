@@ -10,14 +10,19 @@ use clap::{Args, Subcommand};
 
 use crate::config::{Config, HpcConfig};
 use crate::interrupt;
+use crate::ml::queue::{self, Forecast, Job, Partition};
 use crate::ml::runs::{self, CleanRules, LOG_FILE, Listing, MARKER_FILE, Marker, Run, SCRIPT_FILE};
 use crate::ml::task::{self, RunSettings};
-use crate::ml::{is_safe_remote_path, promote, snapshot};
+use crate::ml::{is_safe_name, is_safe_remote_path, promote, snapshot};
 use crate::repos;
 use crate::robot::ssh::{Auth, HostKeys, Session, quote};
 use crate::ui;
 
 const ML_REPO: &str = "solo-ml";
+/// The team's Slurm partition.
+const TEAM_PARTITION: &str = "robocup";
+/// Waiting jobs that `solo ml queue` lists at most.
+const WAITING_SHOWN: usize = 15;
 /// Upload size above which `solo ml run` warns that something big is not excluded.
 const LARGE_UPLOAD: usize = 50 * 1024 * 1024;
 
@@ -33,6 +38,8 @@ pub enum MlCommand {
     Run(RunArgs),
     /// Show runs on the cluster and the state of their jobs
     Status(StatusArgs),
+    /// Check if the robocup partition is free, and if not, when it likely will be
+    Queue(QueueArgs),
     /// Print the log of a run
     Logs(LogsArgs),
     /// Cancel the Slurm job of a run
@@ -116,6 +123,17 @@ pub struct StatusArgs {
     /// Show every run instead of the newest 15
     #[arg(short, long)]
     pub all: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+#[command(after_help = "\
+Shows the sinfo and squeue commands it runs on the cluster. Free means that a job for one
+GPU could start now. The estimate uses the time limits of running jobs and Slurm's planned
+start of waiting ones. Jobs often finish before their limit, so it can be free earlier.")]
+pub struct QueueArgs {
+    /// Slurm partition to check
+    #[arg(long, default_value = TEAM_PARTITION)]
+    pub partition: String,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -211,6 +229,12 @@ pub fn run(command: MlCommand) -> Result<()> {
         MlCommand::Run(args) => submit(&args),
         MlCommand::Check => with_cluster(async |c| check(c).await),
         MlCommand::Status(args) => with_cluster(async |c| status(c, &args).await),
+        MlCommand::Queue(args) => {
+            if !is_safe_name(&args.partition) {
+                bail!("`{}` is not a partition name", args.partition);
+            }
+            with_cluster(async |c| queue(c, &args.partition).await)
+        }
         // `logs` handles Ctrl+C itself, so following can end with its own message.
         MlCommand::Logs(args) => connect_and(async |c| logs(c, &args).await),
         MlCommand::Cancel(args) => with_cluster(async |c| cancel(c, &args).await),
@@ -942,6 +966,127 @@ async fn status(cluster: &Cluster, args: &StatusArgs) -> Result<()> {
         println!("  … {hidden} older run(s), show them with --all");
     }
     Ok(())
+}
+
+/// Shows `command`, runs it on the cluster and returns its output.
+async fn shown(cluster: &Cluster, command: &str) -> Result<String> {
+    println!("$ {command}");
+    let what = command.split(' ').next().unwrap_or(command);
+    Ok(cluster.sh(command).await?.check(what)?.stdout)
+}
+
+async fn queue(cluster: &Cluster, partition: &str) -> Result<()> {
+    let date = shown(cluster, queue::DATE_COMMAND).await?;
+    let sinfo = shown(cluster, &queue::sinfo_command(partition)).await?;
+    if sinfo.trim().is_empty() {
+        bail!("the cluster has no partition `{partition}` (or you may not use it)");
+    }
+    let squeue = shown(cluster, &queue::squeue_command(partition)).await?;
+    let state = Partition::parse(&date, &sinfo, &squeue)?;
+    print!("\n{}", queue_report(partition, &state));
+    Ok(())
+}
+
+/// What `solo ml queue` prints below the commands.
+fn queue_report(partition: &str, state: &Partition) -> String {
+    let unit = state.unit;
+    let time = |t: i64| queue::show_time(state.now, t);
+    let mut lines = vec!["Nodes:".to_owned()];
+    for node in &state.nodes {
+        lines.push(format!(
+            "  {}  {}  {}/{} {}s in use",
+            node.name,
+            node.state,
+            node.used(unit),
+            node.total(unit),
+            unit.name()
+        ));
+    }
+
+    let row = |job: &Job, when: String| {
+        let amount = format!("{} {}", job.amount(unit), unit.name());
+        format!("  {:>10}  {:12}  {amount:>6}  {when}", job.id, job.user)
+    };
+    if state.running().next().is_some() {
+        lines.push("Running:".to_owned());
+        lines.extend(state.running().map(|job| {
+            let when = job.end.map_or("no time limit".to_owned(), |end| {
+                format!("until {} at the latest", time(end))
+            });
+            row(job, when)
+        }));
+    }
+    let waiting = state.waiting().count();
+    if waiting > 0 {
+        lines.push("Waiting:".to_owned());
+        lines.extend(state.waiting().take(WAITING_SHOWN).map(|job| {
+            let when = match job.start {
+                Some(start) => format!("planned to start {}", time(start)),
+                None => format!("no planned start ({})", job.reason),
+            };
+            row(job, when)
+        }));
+        if waiting > WAITING_SHOWN {
+            lines.push(format!("  … {} more", waiting - WAITING_SHOWN));
+        }
+    }
+    lines.push(String::new());
+
+    let gap = |until: Option<i64>| {
+        until.map(|t| {
+            format!(
+                "   Only until {}, then waiting jobs are planned to fill it.",
+                time(t)
+            )
+        })
+    };
+    match state.forecast() {
+        Forecast::Now { until } => {
+            let (free, total) = (state.free(), state.total());
+            lines.push(format!(
+                "✅ {partition} is free: {free} of {total} {}s available now",
+                unit.name()
+            ));
+            lines.extend(gap(until));
+        }
+        Forecast::At { time: at, until } => {
+            let when = if at <= state.now {
+                "any moment now (a job is past its time limit)".to_owned()
+            } else {
+                format!(
+                    "at {} (in {})",
+                    time(at),
+                    queue::show_duration(at - state.now)
+                )
+            };
+            lines.push(format!(
+                "⏳ {partition} is busy. Most likely a {} is free {when},\n   \
+                 or earlier if jobs finish before their time limit.",
+                unit.name()
+            ));
+            lines.extend(gap(until));
+            if let Some(done) = state.all_done().filter(|done| *done > at) {
+                lines.push(format!(
+                    "   All jobs in the queue are done by about {}.",
+                    time(done)
+                ));
+            }
+        }
+        Forecast::Unavailable => lines.push(format!(
+            "❌ {partition} takes no jobs right now: none of its nodes is available"
+        )),
+        Forecast::Unknown => lines.push(format!(
+            "⏳ {partition} is busy, and Slurm does not show when the jobs using it end"
+        )),
+    }
+    let unplanned = state.unplanned();
+    if unplanned > 0 {
+        lines.push(format!(
+            "   ⚠️  {unplanned} waiting job(s) have no planned start yet and may go first."
+        ));
+    }
+    lines.push(String::new());
+    lines.join("\n")
 }
 
 async fn logs(cluster: &Cluster, args: &LogsArgs) -> Result<()> {
