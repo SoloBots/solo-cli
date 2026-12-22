@@ -2,19 +2,23 @@
 //! robot read it from.
 //!
 //! The policy goes to `<solo-core>/models/<name>/policy.onnx`, next to a
-//! `provenance.toml` that says which run it comes from. Nothing reads MLflow at run
-//! time: what a simulator or a robot runs is the file that is checked in.
+//! `provenance.toml` that says which run it comes from. The policy is downloaded from
+//! the run in MLflow. Nothing reads MLflow at run time: what a simulator or a robot runs
+//! is the file that is checked in.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::is_safe_name;
-use super::runs::Run;
+use super::mlflow::{Client, Run, Target};
+use super::runs::{MARKER_FILE, Marker};
 
 pub const MODELS_DIR: &str = "models";
 pub const POLICY_FILE: &str = "policy.onnx";
 pub const PROVENANCE_FILE: &str = "provenance.toml";
+/// Where the training jobs log the final policy in their MLflow run.
+pub const POLICY_ARTIFACT: &str = "policy/policy.onnx";
 
 /// Where a promoted policy came from, written next to it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -22,11 +26,13 @@ pub struct Provenance {
     /// `solo ml promote` time, `YYYYMMDD-HHMMSS` UTC.
     pub promoted: String,
     pub sha256: String,
-    /// The run on the cluster, or empty for a file given with `--file`.
+    /// The run's task and solo run id, or empty for a file given with `--file`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub task: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub run_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub mlflow_run_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub job_id: String,
     /// solo-ml commit the run trained with.
@@ -34,22 +40,23 @@ pub struct Provenance {
     pub solo_ml_commit: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub command: String,
-    /// Path inside the run folder, or the local file given with `--file`.
+    /// The artifact as an MLflow URI, or the local file given with `--file`.
     pub source: String,
 }
 
 impl Provenance {
-    pub fn for_run(run: &Run, source: &str, bytes: &[u8], promoted: String) -> Self {
-        let marker = run.marker.clone().unwrap_or_default();
+    pub fn for_run(policy: &RunPolicy, promoted: String) -> Self {
+        let run = &policy.run;
         Self {
             promoted,
-            sha256: sha256(bytes),
-            task: run.task.clone(),
-            run_id: run.run_id.clone(),
-            job_id: marker.job_id,
-            solo_ml_commit: marker.git_sha,
-            command: marker.command,
-            source: source.to_owned(),
+            sha256: sha256(&policy.bytes),
+            task: run.task().to_owned(),
+            run_id: run.solo_id().to_owned(),
+            mlflow_run_id: run.id.clone(),
+            job_id: run.tag("solo.slurm_job_id").to_owned(),
+            solo_ml_commit: run.tag("solo.git_sha").to_owned(),
+            command: policy.command.clone(),
+            source: format!("runs:/{}/{POLICY_ARTIFACT}", run.id),
         }
     }
 
@@ -85,77 +92,78 @@ pub fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Picks the run's own policy, `logs/<run id>/policy.onnx`, out of the `policy.onnx`
-/// files found in its folder (paths relative to it). Any other one may come from the
-/// solo-ml snapshot the run started from, so the run's details would not describe it.
-pub fn choose_policy<'a>(run_id: &str, found: &'a [String]) -> Result<&'a str> {
-    let own = format!("logs/{run_id}/{POLICY_FILE}");
-    if let Some(path) = found.iter().find(|p| p.ends_with(&own)) {
-        return Ok(path.as_str());
-    }
-    let others: Vec<&str> = found
-        .iter()
-        .map(|p| p.trim())
-        .filter(|p| !p.is_empty())
-        .collect();
-    let hint = format!(
-        "If its folder was cleaned, download policy/{POLICY_FILE} of the run from MLflow and \
-         use `solo ml promote --file`."
+/// A run's final policy, downloaded from MLflow.
+#[derive(Debug)]
+pub struct RunPolicy {
+    pub run: Run,
+    pub bytes: Vec<u8>,
+    /// The training command, or empty if the run did not log it.
+    pub command: String,
+}
+
+/// Finds the run in MLflow and downloads its policy. Blocks until that is done.
+pub fn fetch(client: &Client, target: &Target) -> Result<RunPolicy> {
+    let run = client.find_run(target)?;
+    println!(
+        "⬇️  Downloading {POLICY_ARTIFACT} of {} from MLflow",
+        run.title()
     );
-    if others.is_empty() {
-        bail!("the run has no {own} (yet). {hint}");
-    }
-    bail!(
-        "the run has no {own}, only files it did not write itself:\n  {}\n{hint}",
-        others.join("\n  ")
-    )
+    let bytes = client.artifact(&run, POLICY_ARTIFACT)?.with_context(|| {
+        let why = if run.status == "RUNNING" {
+            "It is still running, and the policy is logged when training ends."
+        } else {
+            "Only RL tasks log one, when their training ends."
+        };
+        format!("{} has no {POLICY_ARTIFACT} in MLflow. {why}", run.title())
+    })?;
+    // The job saves solo's marker file to MLflow when it ends (not before Dec 2026).
+    let command = client
+        .artifact(&run, &format!("job/{MARKER_FILE}"))?
+        .and_then(|marker| toml::from_slice::<Marker>(&marker).ok())
+        .map(|marker| marker.command)
+        .unwrap_or_default();
+    Ok(RunPolicy {
+        run,
+        bytes,
+        command,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ml::runs::Marker;
-
-    #[test]
-    fn the_runs_own_policy_wins() {
-        let found = vec![
-            "./tasks/rl-k1-walk/logs/old/policy.onnx".to_owned(),
-            "./tasks/rl-k1-walk/logs/20261217-120000-abc/policy.onnx".to_owned(),
-        ];
-        assert_eq!(
-            choose_policy("20261217-120000-abc", &found).unwrap(),
-            "./tasks/rl-k1-walk/logs/20261217-120000-abc/policy.onnx"
-        );
-        let err = choose_policy("x", &found[..1]).unwrap_err().to_string();
-        assert!(err.contains("did not write itself"), "{err}");
-        let err = choose_policy("x", &[String::new()])
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("--file"), "{err}");
-    }
 
     #[test]
     fn provenance_names_the_run() {
-        let run = Run {
-            task: "rl-k1-walk".into(),
-            run_id: "20261217-120000-abc".into(),
-            marker: Some(Marker {
-                job_id: "42".into(),
-                git_sha: "abc12345".into(),
-                command: "python train.py".into(),
-                ..Marker::default()
-            }),
+        let policy = RunPolicy {
+            run: Run::for_test(
+                "f411b017b522408997a9f3777bcb4fc9",
+                &[
+                    ("solo.task", "rl-k1-walk"),
+                    ("solo.run_id", "20261217-120000-abc"),
+                    ("solo.git_sha", "abc12345"),
+                    ("solo.slurm_job_id", "42"),
+                ],
+            ),
+            bytes: b"abc".to_vec(),
+            command: "python train.py".into(),
         };
-        let text =
-            Provenance::for_run(&run, "logs/x/policy.onnx", b"abc", "20261217-130000".into())
-                .to_toml()
-                .unwrap();
+        let text = Provenance::for_run(&policy, "20261217-130000".into())
+            .to_toml()
+            .unwrap();
         assert!(text.starts_with("# Written by `solo ml promote`"));
-        assert!(text.contains("run_id = \"20261217-120000-abc\""));
-        assert!(text.contains("solo_ml_commit = \"abc12345\""));
-        assert!(text.contains(
-            "sha256 = \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\""
-        ));
+        for line in [
+            "task = \"rl-k1-walk\"",
+            "run_id = \"20261217-120000-abc\"",
+            "mlflow_run_id = \"f411b017b522408997a9f3777bcb4fc9\"",
+            "job_id = \"42\"",
+            "solo_ml_commit = \"abc12345\"",
+            "command = \"python train.py\"",
+            "source = \"runs:/f411b017b522408997a9f3777bcb4fc9/policy/policy.onnx\"",
+            "sha256 = \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"",
+        ] {
+            assert!(text.contains(line), "{line} is missing in:\n{text}");
+        }
         let text = Provenance::for_file("policy.onnx", b"", "t".into())
             .to_toml()
             .unwrap();
