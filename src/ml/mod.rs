@@ -2,10 +2,12 @@
 //!
 //! * [`task`] finds `tasks/<name>/task.toml` files and renders their sbatch scripts.
 //! * [`snapshot`] packs the files of a solo-ml checkout that a run needs.
+//! * [`mlflow`] reads runs and their files from the MLflow server.
 //! * [`promote`] pins a trained policy in solo-core.
 //! * [`queue`] tells how busy a Slurm partition is and when it has room again.
 //! * [`runs`] describes runs on the cluster and decides which ones `solo ml clean` removes.
 
+pub mod mlflow;
 pub mod promote;
 pub mod queue;
 pub mod runs;

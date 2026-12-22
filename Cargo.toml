@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 anyhow = "1.0.105"
+base64 = "0.23.1"
 clap = { version = "4.6.1", features = ["derive"] }
 crossterm = "0.29.0"
 ctrlc = "3.5.4"
@@ -17,12 +18,15 @@ flate2 = "1.1.11"
 globset = "0.4.22"
 ratatui = "0.30.2"
 russh = { version = "0.66.1", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 rustyline = "18.0.1"
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
 sha2 = "0.11.3"
 shlex = "2.0.1"
 tar = "0.4.46"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt", "io-util", "macros", "net", "sync", "time"] }
 toml = "1.2.3"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier", "json"] }
 which = "8.0.5"

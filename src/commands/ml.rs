@@ -13,7 +13,7 @@ use crate::interrupt;
 use crate::ml::queue::{self, Forecast, Job, Partition};
 use crate::ml::runs::{self, CleanRules, LOG_FILE, Listing, MARKER_FILE, Marker, Run, SCRIPT_FILE};
 use crate::ml::task::{self, RunSettings};
-use crate::ml::{is_safe_name, is_safe_remote_path, promote, snapshot};
+use crate::ml::{is_safe_name, is_safe_remote_path, mlflow, promote, snapshot};
 use crate::repos;
 use crate::robot::ssh::{Auth, HostKeys, Session, quote};
 use crate::ui;
@@ -48,7 +48,7 @@ pub enum MlCommand {
     Pull(PullArgs),
     /// Delete old finished runs from the cluster (never active jobs)
     Clean(CleanArgs),
-    /// Copy a run's policy.onnx into solo-core, for the simulator and the robot
+    /// Copy a run's policy.onnx from MLflow into solo-core, for the simulator and the robot
     Promote(PromoteArgs),
 }
 
@@ -174,24 +174,34 @@ pub struct PullArgs {
 
 #[derive(Args, Debug, Clone)]
 #[command(after_help = "\
-The policy goes to <solo-core>/models/<name>/policy.onnx with a provenance.toml that
-records the run, its job, the solo-ml commit and the file's sha256. Commit both in
-solo-core: the simulator and the robot run that file, never one fetched from MLflow.
+RUN is one of
+  <MLflow run id>    the 32 characters shown in MLflow, also in the run's URL
+  <task>/<run id>    solo's run id, the run's name in MLflow (a unique start is enough)
+  <run id>           the same without the task
+  <task>             the newest cluster run of a task
+  <job id>           a Slurm job id
 
-If the run folder was cleaned, download policy/policy.onnx of the run from MLflow and
-promote it with --file, e.g.
-  solo ml promote --file ~/Downloads/policy.onnx --name rl-k1-walk --run-id 20261217-120000-abc
-Without --run-id, provenance.toml only has the file name and its sha256.")]
+The policy is downloaded from MLflow, not from the cluster, so the run folder can be gone.
+Access comes from environment variables:
+  MLFLOW_TRACKING_URI         the server, required
+  MLFLOW_TRACKING_USERNAME, MLFLOW_TRACKING_PASSWORD
+                              if the server needs a login
+  MLFLOW_TRACKING_TOKEN       or a token instead
+
+It goes to <solo-core>/models/<name>/policy.onnx with a provenance.toml that records the
+run, its job, the solo-ml commit and the file's sha256. Commit both in solo-core: the
+simulator and the robot run that file, never one fetched from MLflow.")]
 pub struct PromoteArgs {
-    #[command(flatten)]
-    pub target: TargetArgs,
-    /// Promote this local policy.onnx instead of one from a run on the cluster
+    /// The run in MLflow: its id, <task>/<run id>, a task name or a Slurm job id
+    #[arg(required_unless_present = "file")]
+    pub run: Option<String>,
+    /// Promote this local policy.onnx instead of one from a run in MLflow
     #[arg(long, value_name = "FILE", conflicts_with = "run")]
     pub file: Option<PathBuf>,
     /// Folder under solo-core/models/ (default: the run's task)
     #[arg(long)]
     pub name: Option<String>,
-    /// With --file: the MLflow run (name or id) the file comes from, kept in provenance.toml
+    /// With --file: the run the file comes from, kept in provenance.toml
     #[arg(long, requires = "file")]
     pub run_id: Option<String>,
 }
@@ -241,7 +251,7 @@ pub fn run(command: MlCommand) -> Result<()> {
         MlCommand::Pull(args) => with_cluster(async |c| pull(c, &args).await),
         MlCommand::Clean(args) => with_cluster(async |c| clean(c, &args).await),
         MlCommand::Promote(args) if args.file.is_some() => promote_file(&args),
-        MlCommand::Promote(args) => with_cluster(async |c| promote_run(c, &args).await),
+        MlCommand::Promote(args) => promote_run(&args),
     }
 }
 
@@ -1362,36 +1372,43 @@ fn promote_file(args: &PromoteArgs) -> Result<()> {
     write_promoted(&dir, &bytes, &provenance)
 }
 
-async fn promote_run(cluster: &Cluster, args: &PromoteArgs) -> Result<()> {
-    let listing = cluster.listing().await?;
-    let run = listing.resolve(args.target.run.as_deref())?;
-    let dir = model_dir(args.name.as_deref().unwrap_or(&run.task))?;
-    if listing.is_active(run) {
-        println!(
-            "⚠️  {} is still running, its policy.onnx may not be the final one.",
-            run.name()
-        );
+fn promote_run(args: &PromoteArgs) -> Result<()> {
+    let target = mlflow::Target::parse(args.run.as_deref().unwrap_or_default())?;
+    let config = Config::load()?;
+    let cluster_uri = config
+        .hpc
+        .as_ref()
+        .and_then(|hpc| hpc.env.get(mlflow::URI_ENV))
+        .map(String::as_str);
+    let access = mlflow::Access::from_env(cluster_uri)?;
+    // Fail before the download if solo-core is missing or the name is bad.
+    config.require_repo("solo-core")?;
+    if let Some(name) = &args.name {
+        promote::check_name(name)?;
     }
-    let run_dir = run.dir(cluster.root());
-    let found = cluster
-        .sh(&format!(
-            "cd {} && find . -name .venv -prune -o -name {} -type f -print",
-            quote(&run_dir),
-            promote::POLICY_FILE
-        ))
-        .await?
-        .check("looking for the policy")?;
-    let lines: Vec<String> = found.stdout.lines().map(str::to_owned).collect();
-    let source = promote::choose_policy(&run.run_id, &lines)?
-        .trim_start_matches("./")
-        .to_owned();
-    println!("⬇️  Downloading {source} of {}", run.name());
-    let staging = tempfile::tempdir().context("could not create a temporary folder")?;
-    let script = format!("cd {} && tar -czf - -- {}", quote(&run_dir), quote(&source));
-    download(cluster, &script, staging.path()).await?;
-    let bytes = fs::read(staging.path().join(&source)).context("the download has no policy")?;
-    let provenance = promote::Provenance::for_run(run, &source, &bytes, runs::stamp(runs::now()));
-    write_promoted(&dir, &bytes, &provenance)
+
+    // The client blocks, so it gets its own thread and Ctrl+C can still stop the command.
+    let runtime = runtime()?;
+    let download =
+        runtime.spawn_blocking(move || promote::fetch(&mlflow::Client::new(access), &target));
+    let result = runtime.block_on(interrupt::cancellable(async {
+        download.await.context("the download crashed")?
+    }));
+    runtime.shutdown_background();
+    let policy = result?;
+
+    match policy.run.status.as_str() {
+        "FINISHED" => {}
+        "RUNNING" => println!("⚠️  The run is still running, its policy may not be the final one."),
+        status => println!("⚠️  The run ended as {status}, its policy may not be fully trained."),
+    }
+    let name = match (args.name.as_deref(), policy.run.task()) {
+        (Some(name), _) => name,
+        (None, "") => bail!("the run has no solo.task tag, choose the folder with --name"),
+        (None, task) => task,
+    };
+    let provenance = promote::Provenance::for_run(&policy, runs::stamp(runs::now()));
+    write_promoted(&model_dir(name)?, &policy.bytes, &provenance)
 }
 
 /// Moves `new` to `target`, replacing whatever was at `target`. False if `new` is missing.
