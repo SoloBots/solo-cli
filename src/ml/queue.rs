@@ -9,8 +9,9 @@ use anyhow::{Context, Result, bail};
 use super::runs::{parse_stamp, stamp};
 
 /// Fields and widths for `sinfo -O`. Slurm pads and cuts every field to its width.
-const NODE_FIELDS: [(&str, usize); 7] = [
+const NODE_FIELDS: [(&str, usize); 8] = [
     ("NodeList", 40),
+    ("Available", 10),
     ("StateLong", 20),
     ("CPUsState", 30),
     ("AllocMem", 15),
@@ -20,12 +21,13 @@ const NODE_FIELDS: [(&str, usize); 7] = [
 ];
 
 /// Fields and widths for `squeue -O`.
-const JOB_FIELDS: [(&str, usize); 13] = [
+const JOB_FIELDS: [(&str, usize); 14] = [
     ("JobArrayID", 24),
     ("UserName", 32),
     ("State", 14),
     ("StartTime", 22),
     ("EndTime", 22),
+    ("NodeList", 200),
     ("NumNodes", 8),
     ("NumTasks", 8),
     ("NumCPUs", 8),
@@ -51,7 +53,10 @@ pub fn sinfo_command(partition: &str) -> String {
 
 /// Lists the partition's jobs, array tasks one by one. `partition` must be a safe name.
 pub fn squeue_command(partition: &str) -> String {
-    format!("squeue -h -r -p {partition} -O {}", format_arg(&JOB_FIELDS))
+    format!(
+        "SLURM_TIME_FORMAT=standard squeue -h -r -p {partition} -O {}",
+        format_arg(&JOB_FIELDS)
+    )
 }
 
 /// Prints the cluster's local time in the format Slurm uses.
@@ -94,6 +99,36 @@ pub fn show_duration(secs: i64) -> String {
         (0, _) => format!("{hours}h {mins}m"),
         _ => format!("{days}d {hours}h"),
     }
+}
+
+/// Names in a Slurm host list like `gpu[1-2,07],login1`. Empty if it can't be read.
+fn expand_hosts(list: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    let mut rest = list.trim();
+    while !rest.is_empty() {
+        let end = rest.find([',', '[']).unwrap_or(rest.len());
+        let prefix = &rest[..end];
+        if !rest[end..].starts_with('[') {
+            hosts.push(prefix.to_owned());
+            rest = rest[end..].trim_start_matches(',');
+            continue;
+        }
+        let Some((ranges, after)) = rest[end + 1..].split_once(']') else {
+            return Vec::new();
+        };
+        let suffix_end = after.find(',').unwrap_or(after.len());
+        let suffix = &after[..suffix_end];
+        for range in ranges.split(',') {
+            let (from, to) = range.split_once('-').unwrap_or((range, range));
+            let (Ok(first), Ok(last)) = (from.parse::<u32>(), to.parse::<u32>()) else {
+                return Vec::new();
+            };
+            let width = from.len();
+            hosts.extend((first..=last).map(|n| format!("{prefix}{n:0width$}{suffix}")));
+        }
+        rest = after[suffix_end..].trim_start_matches(',');
+    }
+    hosts
 }
 
 /// Number of GPUs in a list like `gpu:a100:2(IDX:0-1)`, `gres/gpu:1` or `gres/gpu=1`.
@@ -145,6 +180,8 @@ impl Unit {
 pub struct Node {
     pub name: String,
     pub state: String,
+    /// The partition is `up`. A partition that is down can still list idle nodes.
+    pub partition_up: bool,
     pub gpus: u32,
     pub gpus_used: u32,
     pub cpus: u32,
@@ -158,7 +195,8 @@ impl Node {
     pub fn usable(&self) -> bool {
         // Suffixes: `*` not responding, `$` maintenance; `~`, `#`, `-` and others are fine.
         let state = self.state.to_ascii_lowercase();
-        !state.contains(['*', '$'])
+        self.partition_up
+            && !state.contains(['*', '$'])
             && ["idle", "mixed", "allocated", "completing", "planned"]
                 .contains(&state.trim_end_matches(|c: char| !c.is_ascii_alphabetic()))
     }
@@ -179,6 +217,11 @@ impl Node {
 
     /// What a new job could get here now. A free GPU is no use without a CPU and memory.
     pub fn free(&self, unit: Unit) -> u32 {
+        // Slurm starts nothing on a node while a job on it is completing (suffix `+`).
+        let state = self.state.to_ascii_lowercase();
+        if state.starts_with("completing") || state.contains('+') {
+            return 0;
+        }
         if !self.usable() || self.memory_full || self.cpus_used >= self.cpus {
             return 0;
         }
@@ -197,6 +240,8 @@ pub struct Job {
     pub end: Option<i64>,
     pub gpus: u32,
     pub cpus: u32,
+    /// Where it runs, empty for waiting jobs.
+    pub nodes: Vec<String>,
     pub reason: String,
 }
 
@@ -232,6 +277,14 @@ pub enum Forecast {
     Unknown,
 }
 
+/// When a waiting job is expected to run.
+#[derive(Debug)]
+struct Planned {
+    start: i64,
+    end: i64,
+    amount: u32,
+}
+
 #[derive(Debug)]
 pub struct Partition {
     pub now: i64,
@@ -239,6 +292,8 @@ pub struct Partition {
     pub nodes: Vec<Node>,
     /// Running jobs by end time, then waiting jobs by planned start.
     pub jobs: Vec<Job>,
+    /// Waiting jobs with a planned start, see [`Partition::plan`].
+    planned: Vec<Planned>,
 }
 
 impl Partition {
@@ -269,12 +324,15 @@ impl Partition {
         } else {
             Unit::Cpu
         };
-        Ok(Self {
+        let mut partition = Self {
             now,
             unit,
             nodes,
             jobs,
-        })
+            planned: Vec::new(),
+        };
+        partition.plan();
+        Ok(partition)
     }
 
     pub fn total(&self) -> u32 {
@@ -306,66 +364,103 @@ impl Partition {
         job.end.unwrap_or(i64::MAX).max(self.now)
     }
 
-    /// Used by the jobs in the queue at `time`, by Slurm's plan.
-    fn planned_use(&self, time: i64) -> u32 {
-        self.jobs
-            .iter()
-            .filter(|job| {
-                if job.pending() {
-                    job.start.is_some_and(|start| start.max(self.now) <= time)
-                        && job.end.is_none_or(|end| time < end)
-                } else {
-                    time < self.end_of(job)
+    /// What running jobs leave free at `time`, node by node: a GPU only counts if its node
+    /// also has a CPU and memory. Usage that no listed job explains (jobs of another
+    /// partition, or jobs we may not see) never ends.
+    fn left_by_running(&self, time: i64) -> u32 {
+        let usable = self.nodes.iter().filter(|node| node.usable());
+        usable
+            .map(|node| {
+                let (mut gpus, mut cpus) = (node.gpus_used, node.cpus_used);
+                let mut memory_full = node.memory_full;
+                for job in self.running() {
+                    if job.nodes.contains(&node.name) && self.end_of(job) <= time {
+                        let share = job.nodes.len() as u32;
+                        gpus = gpus.saturating_sub(job.gpus.div_ceil(share));
+                        cpus = cpus.saturating_sub(job.cpus.div_ceil(share));
+                        memory_full = false;
+                    }
                 }
+                if memory_full || cpus >= node.cpus {
+                    return 0;
+                }
+                let used = match self.unit {
+                    Unit::Gpu => gpus,
+                    Unit::Cpu => cpus,
+                };
+                node.total(self.unit).saturating_sub(used)
             })
-            .map(|job| job.amount(self.unit))
             .sum()
     }
 
+    /// What running jobs and the waiting jobs planned so far leave free at `time`.
+    fn free_at(&self, time: i64) -> u32 {
+        let planned = self.planned.iter();
+        let taken: u32 = planned
+            .filter(|job| job.start <= time && time < job.end)
+            .map(|job| job.amount)
+            .sum();
+        self.left_by_running(time).saturating_sub(taken)
+    }
+
+    /// Times at which something is released, in order.
+    fn releases(&self) -> Vec<i64> {
+        let mut times: Vec<i64> = self
+            .running()
+            .map(|job| self.end_of(job))
+            .chain(self.planned.iter().map(|job| job.end))
+            .filter(|end| *end < i64::MAX)
+            .collect();
+        times.sort_unstable();
+        times
+    }
+
+    /// Fills `planned` from the starts Slurm planned. Slurm gives all waiting tasks of an
+    /// array the start of the first one, so a job that doesn't fit then is moved to the
+    /// next time it does.
+    fn plan(&mut self) {
+        let waiting: Vec<(i64, i64, u32)> = self
+            .waiting()
+            .filter_map(|job| {
+                let start = job.start?;
+                let length = job.end.map_or(i64::MAX, |end| end - start);
+                Some((start.max(self.now), length, job.amount(self.unit)))
+            })
+            .collect();
+        for (planned, length, amount) in waiting {
+            let start = std::iter::once(planned)
+                .chain(self.releases().into_iter().filter(|time| *time > planned))
+                .find(|time| self.free_at(*time) >= amount)
+                // It never fits by this model, so trust Slurm.
+                .unwrap_or(planned);
+            self.planned.push(Planned {
+                start,
+                end: start.saturating_add(length),
+                amount,
+            });
+        }
+    }
+
     pub fn forecast(&self) -> Forecast {
-        let total = self.total();
-        if total == 0 {
+        if self.total() == 0 {
             return Forecast::Unavailable;
         }
-        // In use but not by a job squeue showed: jobs of another partition on the same
-        // nodes, or jobs we may not see. Nobody knows when they end.
-        let used: u32 = self
-            .nodes
-            .iter()
-            .filter(|node| node.usable())
-            .map(|node| node.used(self.unit))
-            .sum();
-        let seen: u32 = self.running().map(|job| job.amount(self.unit)).sum();
-        let unseen = used.saturating_sub(seen);
-        let full = |time: i64| self.planned_use(time) + unseen >= total;
-
         // The next planned start after `time` that leaves nothing free.
         let filled_after = |time: i64| {
-            self.waiting()
-                .filter_map(|job| job.start)
-                .filter(|start| *start > time && full(*start))
+            self.planned
+                .iter()
+                .map(|job| job.start)
+                .filter(|start| *start > time && self.free_at(*start) == 0)
                 .min()
         };
-
         if self.free() > 0 {
             return Forecast::Now {
                 until: filled_after(self.now),
             };
         }
-        let mut ends: Vec<i64> = self
-            .jobs
-            .iter()
-            .filter_map(|job| {
-                if job.pending() {
-                    job.start.and(job.end)
-                } else {
-                    job.end.map(|end| end.max(self.now))
-                }
-            })
-            .collect();
-        ends.sort_unstable();
-        ends.into_iter()
-            .find(|end| !full(*end))
+        self.releases()
+            .into_iter()
+            .find(|time| self.free_at(*time) > 0)
             .map_or(Forecast::Unknown, |time| Forecast::At {
                 time,
                 until: filled_after(time),
@@ -374,27 +469,26 @@ impl Partition {
 
     /// When every job in the queue is done, if all of them have an end.
     pub fn all_done(&self) -> Option<i64> {
-        // Slurm gives all waiting tasks of an array the planned start of the first one. If
-        // they don't fit at once, the later ones end at an unknown time.
-        let overbooked = self
-            .waiting()
-            .filter_map(|job| job.start)
-            .any(|start| self.planned_use(start.max(self.now)) > self.total());
-        if overbooked {
-            return None;
-        }
-        self.jobs
-            .iter()
-            .filter(|job| !job.held())
-            .map(|job| job.end.map(|end| end.max(self.now)))
-            .collect::<Option<Vec<_>>>()?
-            .into_iter()
+        let running = self.running().map(|job| self.end_of(job));
+        let planned = self.planned.iter().map(|job| job.end);
+        running
+            .chain(planned)
             .max()
+            .filter(|end| *end < i64::MAX && self.unplanned() == 0)
     }
 }
 
 fn parse_node(line: &str) -> Result<Node> {
-    let [name, state, cpus, alloc_mem, memory, gres, gres_used] = columns(line, &NODE_FIELDS);
+    let [
+        name,
+        available,
+        state,
+        cpus,
+        alloc_mem,
+        memory,
+        gres,
+        gres_used,
+    ] = columns(line, &NODE_FIELDS);
     // Allocated/idle/other/total
     let cpu_counts: Vec<u32> = cpus.split('/').filter_map(|n| n.parse().ok()).collect();
     let [cpus_used, _, _, cpus] = cpu_counts[..] else {
@@ -405,6 +499,7 @@ fn parse_node(line: &str) -> Result<Node> {
     Ok(Node {
         name,
         state,
+        partition_up: available == "up",
         gpus: count_gpus(&gres),
         gpus_used: count_gpus(&gres_used),
         cpus,
@@ -420,6 +515,7 @@ fn parse_job(line: &str) -> Result<Job> {
         state,
         start,
         end,
+        node_list,
         nodes,
         tasks,
         cpus,
@@ -447,6 +543,7 @@ fn parse_job(line: &str) -> Result<Job> {
         end: parse_time(&end),
         gpus,
         cpus: count(&cpus),
+        nodes: expand_hosts(&node_list),
         id,
         user,
         state,
@@ -476,6 +573,7 @@ mod tests {
             &NODE_FIELDS,
             [
                 name,
+                "up",
                 state,
                 cpus,
                 "2048",
@@ -499,6 +597,7 @@ mod tests {
                 state,
                 &time(start),
                 &time(end),
+                if state == "PENDING" { "" } else { "g1" },
                 "1",
                 "1",
                 "1",
@@ -590,15 +689,79 @@ mod tests {
     }
 
     #[test]
-    fn array_tasks_that_do_not_fit_have_no_common_end() {
+    fn array_tasks_that_do_not_fit_at_once_run_in_turns() {
         let sinfo = node("g1", "mixed", "2/6/0/8", 2);
         let mut squeue = job("1", "RUNNING", "12:00", "14:00", "gres/gpu:2");
-        for id in ["2_0", "2_1"] {
+        for id in ["2_0", "2_1", "2_2", "2_3"] {
             squeue += &job(id, "PENDING", "14:00", "15:00", "gres/gpu:1");
         }
-        assert_eq!(parse(&sinfo, &squeue).all_done(), Some(at("15:00")));
-        squeue += &job("2_2", "PENDING", "14:00", "15:00", "gres/gpu:1");
-        assert_eq!(parse(&sinfo, &squeue).all_done(), None);
+        let p = parse(&sinfo, &squeue);
+        assert_eq!(p.all_done(), Some(at("16:00")));
+        assert_eq!(
+            p.forecast(),
+            Forecast::At {
+                time: at("16:00"),
+                until: None
+            }
+        );
+    }
+
+    #[test]
+    fn expands_host_lists() {
+        assert_eq!(
+            expand_hosts("gpu[1-2,07],login1"),
+            ["gpu1", "gpu2", "gpu07", "login1"]
+        );
+        assert_eq!(expand_hosts("n[1-2]-ib,m"), ["n1-ib", "n2-ib", "m"]);
+        assert!(expand_hosts("").is_empty());
+        assert!(expand_hosts("gpu[1-").is_empty());
+    }
+
+    #[test]
+    fn a_partition_that_is_down_is_unavailable() {
+        let sinfo = node("g1", "idle", "0/8/0/8", 0).replace("up  ", "down");
+        assert_eq!(parse(&sinfo, "").forecast(), Forecast::Unavailable);
+    }
+
+    #[test]
+    fn completing_nodes_take_nothing_new_yet() {
+        for state in ["completing", "mixed+"] {
+            let sinfo = node("g1", state, "1/7/0/8", 1);
+            assert_eq!(parse(&sinfo, "").free(), 0, "{state}");
+        }
+    }
+
+    #[test]
+    fn jobs_on_draining_nodes_do_not_release_usable_gpus() {
+        let sinfo = node("g1", "mixed", "2/6/0/8", 2) + &node("g2", "draining", "1/7/0/8", 2);
+        let squeue = job("1", "RUNNING", "12:00", "14:00", "gres/gpu:2").replace("g1 ", "g2 ");
+        assert_eq!(parse(&sinfo, &squeue).forecast(), Forecast::Unknown);
+    }
+
+    #[test]
+    fn a_node_needs_gpu_and_cpu_at_the_same_time() {
+        // g1: a CPU job blocks both GPUs until 18:00. g2: its GPUs are used until 18:00,
+        // and the CPUs that are released at 14:00 don't help.
+        let sinfo = node("g1", "allocated", "8/0/0/8", 0) + &node("g2", "allocated", "8/0/0/8", 2);
+        let cpus = |line: String, node: &str, n: &str| {
+            let at = JOB_FIELDS.iter().take(8).map(|(_, w)| w).sum::<usize>();
+            let line = line.replace("g1 ", &format!("{node} "));
+            format!("{}{n}{}", &line[..at], &line[at + 1..])
+        };
+        let squeue = cpus(job("1", "RUNNING", "12:00", "18:00", "N/A"), "g1", "8")
+            + &cpus(
+                job("2", "RUNNING", "12:00", "18:00", "gres/gpu:2"),
+                "g2",
+                "1",
+            )
+            + &cpus(job("3", "RUNNING", "12:00", "14:00", "N/A"), "g2", "7");
+        assert_eq!(
+            parse(&sinfo, &squeue).forecast(),
+            Forecast::At {
+                time: at("18:00"),
+                until: None
+            }
+        );
     }
 
     #[test]

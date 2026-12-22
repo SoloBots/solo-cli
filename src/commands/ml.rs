@@ -971,7 +971,9 @@ async fn status(cluster: &Cluster, args: &StatusArgs) -> Result<()> {
 /// Shows `command`, runs it on the cluster and returns its output.
 async fn shown(cluster: &Cluster, command: &str) -> Result<String> {
     println!("$ {command}");
-    let what = command.split(' ').next().unwrap_or(command);
+    // The program, after any `NAME=value` in front of it.
+    let what = command.split(' ').find(|word| !word.contains('='));
+    let what = what.unwrap_or(command);
     Ok(cluster.sh(command).await?.check(what)?.stdout)
 }
 
@@ -1076,7 +1078,7 @@ fn queue_report(partition: &str, state: &Partition) -> String {
             "❌ {partition} takes no jobs right now: none of its nodes is available"
         )),
         Forecast::Unknown => lines.push(format!(
-            "⏳ {partition} is busy, and Slurm does not show when the jobs using it end"
+            "⏳ {partition} is busy, and Slurm does not show when it has room again"
         )),
     }
     let unplanned = state.unplanned();
