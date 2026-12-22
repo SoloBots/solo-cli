@@ -34,6 +34,42 @@ pub struct Config {
     /// Login and folders on the HPC cluster, used by `solo ml`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hpc: Option<HpcConfig>,
+    /// Settings for `solo ml` commands that run on this machine.
+    #[serde(skip_serializing_if = "LocalConfig::is_empty")]
+    pub local: LocalConfig,
+}
+
+/// The `[local]` table: what `solo ml` uses on this machine instead of on the cluster.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LocalConfig {
+    /// Environment variables for `solo ml promote` and `solo ml run --local`, e.g.
+    /// `MLFLOW_TRACKING_URI`. A variable that is set in the shell wins.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+impl LocalConfig {
+    fn is_empty(&self) -> bool {
+        self.env.is_empty()
+    }
+
+    /// Value of a variable: the shell's if it is set there, otherwise the one in `[local.env]`.
+    pub fn var(&self, name: &str) -> Option<String> {
+        if std::env::var_os(name).is_some() {
+            return std::env::var(name).ok();
+        }
+        self.env.get(name).cloned()
+    }
+
+    /// The variables of `[local.env]` that the shell does not set itself.
+    pub fn additional_env(&self) -> BTreeMap<String, String> {
+        self.env
+            .iter()
+            .filter(|(name, _)| std::env::var_os(name).is_none())
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
+    }
 }
 
 /// The `[hpc]` table: where `solo ml` submits training jobs.
@@ -144,6 +180,9 @@ impl Config {
         }
         if updated.hpc != original.hpc {
             self.hpc.clone_from(&updated.hpc);
+        }
+        if updated.local != original.local {
+            self.local.clone_from(&updated.local);
         }
         for (name, path) in &updated.repos {
             if original.repos.get(name) != Some(path) {
@@ -284,6 +323,37 @@ mod tests {
         assert!(!hpc.sync_on_login);
         let again: Config = toml::from_str(&toml::to_string_pretty(&config).unwrap()).unwrap();
         assert_eq!(again, config);
+    }
+
+    #[test]
+    fn local_env_round_trips_and_the_shell_wins() {
+        let text = r#"
+            [local.env]
+            SOLO_TEST_ONLY_IN_CONFIG = "config"
+            PATH = "config"
+        "#;
+        let config: Config = toml::from_str(text).unwrap();
+        let again: Config = toml::from_str(&toml::to_string_pretty(&config).unwrap()).unwrap();
+        assert_eq!(again, config);
+
+        let local = &config.local;
+        assert_eq!(
+            local.var("SOLO_TEST_ONLY_IN_CONFIG").as_deref(),
+            Some("config")
+        );
+        assert_eq!(local.var("PATH"), std::env::var("PATH").ok());
+        assert_eq!(local.var("SOLO_TEST_NOWHERE"), None);
+        assert_eq!(
+            local.additional_env().into_keys().collect::<Vec<_>>(),
+            ["SOLO_TEST_ONLY_IN_CONFIG"]
+        );
+        // Variables belong in [local.env], not directly in [local].
+        assert!(toml::from_str::<Config>("[local]\nHF_TOKEN = \"x\"").is_err());
+        assert!(
+            !toml::to_string_pretty(&Config::default())
+                .unwrap()
+                .contains("local")
+        );
     }
 
     #[test]

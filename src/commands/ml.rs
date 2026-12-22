@@ -182,7 +182,7 @@ RUN is one of
   <job id>           a Slurm job id
 
 The policy is downloaded from MLflow, not from the cluster, so the run folder can be gone.
-Access comes from environment variables:
+Access comes from [local.env] in config.toml or your shell (the shell wins):
   MLFLOW_TRACKING_URI         the server, required
   MLFLOW_TRACKING_USERNAME, MLFLOW_TRACKING_PASSWORD
                               if the server needs a login
@@ -629,6 +629,11 @@ fn run_local(args: &RunArgs) -> Result<()> {
     let argv = local_argv(&task, &args.args)?;
     let command = format!("uv run {}", full_command(&task, &args.args)?);
     let dir = repo.join(&task.dir);
+    // Weakest first: [local.env], then what the job script would set.
+    let additional = config.local.additional_env();
+    for key in additional.keys() {
+        task::check_env_name(key).context("in [local.env] of config.toml")?;
+    }
     let env = local_env(&task, &snapshot::git_sha(&repo)?);
     for key in env.keys() {
         task::check_env_name(key).with_context(|| format!("in [env] of {}", task.dir))?;
@@ -639,12 +644,17 @@ fn run_local(args: &RunArgs) -> Result<()> {
         for (key, value) in &env {
             println!("   {key}={value}");
         }
+        // These may be secrets.
+        for key in additional.keys().filter(|key| !env.contains_key(*key)) {
+            println!("   {key}=<from [local.env]>");
+        }
         return Ok(());
     }
     let status = std::process::Command::new("uv")
         .arg("run")
         .args(&argv)
         .current_dir(&dir)
+        .envs(&additional)
         .envs(&env)
         .status()
         .with_context(|| {
@@ -1380,7 +1390,7 @@ fn promote_run(args: &PromoteArgs) -> Result<()> {
         .as_ref()
         .and_then(|hpc| hpc.env.get(mlflow::URI_ENV))
         .map(String::as_str);
-    let access = mlflow::Access::from_env(cluster_uri)?;
+    let access = mlflow::Access::from_vars(|name| config.local.var(name), cluster_uri)?;
     // Fail before the download if solo-core is missing or the name is bad.
     config.require_repo("solo-core")?;
     if let Some(name) = &args.name {
