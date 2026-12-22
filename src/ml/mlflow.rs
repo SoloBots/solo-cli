@@ -1,7 +1,7 @@
 //! Reads runs and their artifacts from an MLflow tracking server over its REST API.
 //!
 //! Access comes from the environment variables that MLflow's own clients use, see
-//! [`Access::from_env`]. The training jobs tag their runs with `solo.task`,
+//! [`Access::from_vars`]. The training jobs tag their runs with `solo.task`,
 //! `solo.run_id`, `solo.git_sha` and `solo.slurm_job_id` (solo-ml-common in solo-ml).
 
 use std::collections::BTreeMap;
@@ -40,11 +40,10 @@ impl Access {
     /// Reads `MLFLOW_TRACKING_URI` and, if the server needs a login,
     /// `MLFLOW_TRACKING_USERNAME` and `MLFLOW_TRACKING_PASSWORD`, or `MLFLOW_TRACKING_TOKEN`.
     /// `cluster_uri` is the server the cluster jobs use, only for the error message.
-    pub fn from_env(cluster_uri: Option<&str>) -> Result<Self> {
-        Self::from_vars(|name| std::env::var(name).ok(), cluster_uri)
-    }
-
-    fn from_vars(var: impl Fn(&str) -> Option<String>, cluster_uri: Option<&str>) -> Result<Self> {
+    pub fn from_vars(
+        var: impl Fn(&str) -> Option<String>,
+        cluster_uri: Option<&str>,
+    ) -> Result<Self> {
         let var = |name| {
             var(name)
                 .map(|v| v.trim().to_owned())
@@ -53,13 +52,16 @@ impl Access {
         let Some(uri) = var(URI_ENV) else {
             let example = cluster_uri.unwrap_or("https://mlflow.example.org");
             let note = if cluster_uri.is_some() {
-                " (the server your cluster jobs log to, from config.toml)"
+                "\nThat is the server your cluster jobs log to."
             } else {
                 ""
             };
             bail!(
-                "{URI_ENV} is not set, so solo does not know your MLflow server. Set it{note}:\n  \
-                 export {URI_ENV}={example}\n\
+                "{URI_ENV} is not set, so solo does not know your MLflow server. \
+                 Set it in config.toml (`solo config path`):\n  \
+                 [local.env]\n  \
+                 {URI_ENV} = \"{example}\"\n\
+                 or in your shell with `export {URI_ENV}={example}`.{note}\n\
                  If the server needs a login, also set {USERNAME_ENV} and {PASSWORD_ENV}, \
                  or {TOKEN_ENV}."
             );
