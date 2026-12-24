@@ -9,8 +9,11 @@
 //!
 //! Both list files the same way, with `[[files]]` entries. That shared part is in
 //! [`files`].
+//!
+//! [`engine`] builds TensorRT engines from YOLO models on the robot.
 
 pub mod deploy_manifest;
+pub mod engine;
 pub mod files;
 pub mod init_manifest;
 pub mod ssh;

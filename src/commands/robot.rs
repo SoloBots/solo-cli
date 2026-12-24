@@ -1,14 +1,17 @@
 //! `solo robot`: set up and inspect robots over SSH.
 
 use std::fs;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 
 use crate::config::Config;
 use crate::interrupt;
+use crate::ml::{promote, runs};
 use crate::repos;
+use crate::robot::engine::{self, ExportOptions, ExportResult, Provenance};
 use crate::robot::files::FileCopy;
 use crate::robot::init_manifest::{self, InitManifest};
 use crate::robot::ssh::{Auth, Session, quote};
@@ -24,6 +27,8 @@ pub enum RobotCommand {
     Init(InitArgs),
     /// Check which of those files are present on a robot
     Check(ConnectArgs),
+    /// Build a TensorRT .engine from a YOLO .pt model on a robot and copy it back
+    ExportEngine(ExportEngineArgs),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -63,10 +68,38 @@ pub struct InitArgs {
     pub dry_run: bool,
 }
 
+#[derive(Args, Debug, Clone)]
+#[command(after_help = "\
+A TensorRT engine only runs on the GPU and TensorRT version it was built with, so
+it is built on the robot: the .pt is uploaded to a temporary folder, exported with
+the robot's python3 and ultralytics (like `YOLO(model).export(format=\"engine\",
+device=0, half=True)`), and the engine is copied back next to the .pt. A
+<name>.engine.toml next to it records the source and the robot's TensorRT version.
+
+Building takes a few minutes and needs GPU memory: stop the robot program first
+if the build runs out of memory.")]
+pub struct ExportEngineArgs {
+    #[command(flatten)]
+    pub connect: ConnectArgs,
+
+    /// Model in solo-core's models/vision (`yolo26n` or `yolo26n.pt`) or a path
+    /// to a .pt file. Asked for when there are several and none is given.
+    pub model: Option<String>,
+
+    /// Build an FP32 engine instead of FP16
+    #[arg(long)]
+    pub fp32: bool,
+
+    /// Input image size the engine is built for (ultralytics default: the training size)
+    #[arg(long, value_name = "PIXELS")]
+    pub imgsz: Option<u32>,
+}
+
 pub fn run(command: RobotCommand) -> Result<()> {
     match command {
         RobotCommand::Init(args) => init_booster_k1(&args),
         RobotCommand::Check(args) => check(&args),
+        RobotCommand::ExportEngine(args) => export_engine(&args),
     }
 }
 
@@ -123,6 +156,175 @@ fn check(args: &ConnectArgs) -> Result<()> {
     }
     println!("\nAll {} file(s) present.", manifest.files.len());
     Ok(())
+}
+
+/// `solo robot export-engine`: builds a TensorRT engine from a `.pt` on the robot.
+fn export_engine(args: &ExportEngineArgs) -> Result<()> {
+    let config = Config::load()?;
+    let core = config.require_repo(CORE_REPO)?;
+    let model = pick_model(core, args.model.as_deref())?;
+    let stem = engine::model_stem(&model)?;
+    let source = engine::display_source(core, &model);
+    let contents =
+        fs::read(&model).with_context(|| format!("could not read {}", model.display()))?;
+    let options = ExportOptions {
+        half: !args.fp32,
+        imgsz: args.imgsz,
+    };
+    println!("🧠 Exporting {source} to a TensorRT engine");
+
+    let login = Login::ask(&args.connect, false)?;
+    let (bytes, result) =
+        runtime()?.block_on(build_engine_on_robot(&login, &stem, &contents, options))?;
+
+    let engine_name = format!("{stem}.engine");
+    let engine_path = model.with_file_name(&engine_name);
+    let provenance = Provenance {
+        exported: runs::stamp(runs::now()),
+        source,
+        source_sha256: promote::sha256(&contents),
+        sha256: promote::sha256(&bytes),
+        robot: login.host.clone(),
+        half: options.half,
+        imgsz: options.imgsz,
+        gpu: result.gpu,
+        l4t: result.l4t,
+        tensorrt: result.tensorrt,
+        torch: result.torch,
+        ultralytics: result.ultralytics,
+    };
+    fs::write(&engine_path, &bytes)
+        .with_context(|| format!("could not write {}", engine_path.display()))?;
+    let provenance_path = model.with_file_name(format!("{engine_name}.toml"));
+    fs::write(&provenance_path, provenance.to_toml(&engine_name)?)
+        .with_context(|| format!("could not write {}", provenance_path.display()))?;
+
+    let tensorrt = if provenance.tensorrt.is_empty() {
+        String::new()
+    } else {
+        format!(", TensorRT {}", provenance.tensorrt)
+    };
+    println!(
+        "\n✅ Wrote {} ({:.1} MB{tensorrt}) and {}",
+        engine_path.display(),
+        bytes.len() as f64 / 1e6,
+        provenance_path.display()
+    );
+    Ok(())
+}
+
+/// The `.pt` to export: the one named, the only one in models/vision, or one picked
+/// from a list.
+fn pick_model(core: &Path, name: Option<&str>) -> Result<PathBuf> {
+    if let Some(name) = name {
+        return engine::resolve_model(core, name);
+    }
+    let models = engine::vision_models(core)?;
+    let names: Vec<String> = models
+        .iter()
+        .map(|p| {
+            p.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    match models.len() {
+        0 => bail!(
+            "{} has no .pt files. Put one there or pass a path.",
+            core.join(engine::VISION_DIR).display()
+        ),
+        1 => Ok(models[0].clone()),
+        _ if ui::is_interactive() => {
+            let choice = dialoguer::Select::new()
+                .with_prompt("Model to export")
+                .items(&names)
+                .default(0)
+                .interact_opt()?
+                .context("no model chosen")?;
+            Ok(models[choice].clone())
+        }
+        _ => bail!("several models, name one of: {}", names.join(", ")),
+    }
+}
+
+/// Uploads the model, exports it on the robot and downloads the engine. Always
+/// removes the work folder on the robot, also when cancelled with Ctrl+C.
+async fn build_engine_on_robot(
+    login: &Login,
+    stem: &str,
+    model: &[u8],
+    options: ExportOptions,
+) -> Result<(Vec<u8>, ExportResult)> {
+    let session = interrupt::cancellable(login.connect()).await?;
+    let work = interrupt::cancellable(async {
+        Ok(session
+            .exec("mktemp -d /tmp/solo-engine.XXXXXX", None)
+            .await?
+            .check("creating a work folder on the robot")?
+            .stdout
+            .trim()
+            .to_owned())
+    })
+    .await;
+    let work = match work {
+        Ok(work) => work,
+        Err(err) => {
+            let _ = session.close().await;
+            return Err(err);
+        }
+    };
+
+    let result = interrupt::cancellable(async {
+        let file = format!("{stem}.pt");
+        println!("⬆️  Uploading {file} ({:.1} MB)", model.len() as f64 / 1e6);
+        session.write_file(&format!("{work}/{file}"), model).await?;
+
+        println!(
+            "🔧 Building the engine on {} (this takes a few minutes)",
+            login.host
+        );
+        let [half, imgsz] = options.script_args();
+        let command = format!(
+            "cd {} && python3 -u - {} {} {}",
+            quote(&work),
+            quote(&file),
+            quote(&half),
+            quote(&imgsz)
+        );
+        let status = session
+            .exec_streaming(
+                &command,
+                Some(engine::EXPORT_SCRIPT.as_bytes()),
+                &mut io::stdout(),
+                &mut io::stderr(),
+            )
+            .await?;
+        if status != 0 {
+            bail!("the export on the robot failed (exit status {status}), see its output above");
+        }
+
+        let report = session
+            .read_file(&format!("{work}/{}", engine::RESULT_FILE))
+            .await?;
+        let report: ExportResult = serde_json::from_slice(&report)
+            .context("could not read the export result from the robot")?;
+        let name = if report.engine.is_empty() {
+            format!("{stem}.engine")
+        } else {
+            report.engine.clone()
+        };
+        println!("⬇️  Downloading {name}");
+        let bytes = session.read_file(&format!("{work}/{name}")).await?;
+        Ok((bytes, report))
+    })
+    .await;
+
+    let _ = session
+        .exec(&format!("rm -rf {}", quote(&work)), None)
+        .await;
+    let _ = session.close().await;
+    result
 }
 
 pub(crate) fn describe(file: &FileCopy) -> String {

@@ -258,6 +258,27 @@ impl Session {
         Ok(())
     }
 
+    /// Reads `remote_path` byte for byte (unlike [`exec`](Self::exec), which returns text).
+    pub async fn read_file(&self, remote_path: &str) -> Result<Vec<u8>> {
+        let mut contents = Vec::new();
+        let mut stderr = Vec::new();
+        let status = self
+            .exec_streaming(
+                &format!("cat {}", quote(remote_path)),
+                None,
+                &mut contents,
+                &mut stderr,
+            )
+            .await?;
+        if status != 0 {
+            bail!(
+                "reading {remote_path} failed (exit status {status}): {}",
+                String::from_utf8_lossy(&stderr).trim()
+            );
+        }
+        Ok(contents)
+    }
+
     pub async fn close(self) -> Result<()> {
         self.handle
             .disconnect(Disconnect::ByApplication, "", "en")
