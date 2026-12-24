@@ -21,7 +21,7 @@ use crate::ui;
 const ML_REPO: &str = "solo-ml";
 /// The team's Slurm partition.
 const TEAM_PARTITION: &str = "robocup";
-/// Waiting jobs that `solo ml queue` lists at most.
+/// Waiting jobs that `solo ml status` lists at most.
 const WAITING_SHOWN: usize = 15;
 /// Upload size above which `solo ml run` warns that something big is not excluded.
 const LARGE_UPLOAD: usize = 50 * 1024 * 1024;
@@ -36,10 +36,8 @@ pub enum MlCommand {
     List,
     /// Upload a snapshot of solo-ml and submit a task as a Slurm job
     Run(RunArgs),
-    /// Show runs on the cluster and the state of their jobs
+    /// Show runs and their jobs, and if the robocup partition is free (or when it will be)
     Status(StatusArgs),
-    /// Check if the robocup partition is free, and if not, when it likely will be
-    Queue(QueueArgs),
     /// Print the log of a run
     Logs(LogsArgs),
     /// Cancel the Slurm job of a run
@@ -117,20 +115,17 @@ pub struct RunArgs {
 }
 
 #[derive(Args, Debug, Clone)]
+#[command(after_help = "\
+Below the runs it shows the sinfo and squeue commands it runs on the cluster and what they
+found. Free means that a job for one GPU could start now. The estimate uses the time limits
+of running jobs and Slurm's planned start of waiting ones. Jobs often finish before their
+limit, so it can be free earlier.")]
 pub struct StatusArgs {
     /// Only show runs of this task
     pub task: Option<String>,
     /// Show every run instead of the newest 15
     #[arg(short, long)]
     pub all: bool,
-}
-
-#[derive(Args, Debug, Clone)]
-#[command(after_help = "\
-Shows the sinfo and squeue commands it runs on the cluster. Free means that a job for one
-GPU could start now. The estimate uses the time limits of running jobs and Slurm's planned
-start of waiting ones. Jobs often finish before their limit, so it can be free earlier.")]
-pub struct QueueArgs {
     /// Slurm partition to check
     #[arg(long, default_value = TEAM_PARTITION)]
     pub partition: String,
@@ -238,12 +233,15 @@ pub fn run(command: MlCommand) -> Result<()> {
         MlCommand::Run(args) if args.local => run_local(&args),
         MlCommand::Run(args) => submit(&args),
         MlCommand::Check => with_cluster(async |c| check(c).await),
-        MlCommand::Status(args) => with_cluster(async |c| status(c, &args).await),
-        MlCommand::Queue(args) => {
+        MlCommand::Status(args) => {
             if !is_safe_name(&args.partition) {
                 bail!("`{}` is not a partition name", args.partition);
             }
-            with_cluster(async |c| queue(c, &args.partition).await)
+            with_cluster(async |c| {
+                runs_status(c, &args).await?;
+                // The partition's commands start with an empty line of their own.
+                queue(c, &args.partition).await
+            })
         }
         // `logs` handles Ctrl+C itself, so following can end with its own message.
         MlCommand::Logs(args) => connect_and(async |c| logs(c, &args).await),
@@ -906,7 +904,8 @@ async fn follow_log(cluster: &Cluster, run_dir: &str, lines: u32) -> Result<()> 
     Ok(())
 }
 
-async fn status(cluster: &Cluster, args: &StatusArgs) -> Result<()> {
+/// The runs part of `solo ml status`.
+async fn runs_status(cluster: &Cluster, args: &StatusArgs) -> Result<()> {
     let listing = cluster.listing().await?;
     let mut shown: Vec<&Run> = listing
         .runs
@@ -914,7 +913,10 @@ async fn status(cluster: &Cluster, args: &StatusArgs) -> Result<()> {
         .filter(|run| args.task.as_deref().is_none_or(|task| task == run.task))
         .collect();
     if shown.is_empty() {
-        println!("No runs yet. Start one with `solo ml run <task>`.");
+        match &args.task {
+            Some(task) => println!("No runs of {task} yet."),
+            None => println!("No runs yet. Start one with `solo ml run <task>`."),
+        }
         return Ok(());
     }
     let hidden = if args.all {
